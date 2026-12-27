@@ -1,8 +1,13 @@
+import re
+import math
 import json
+
 
 KNOWLEDGE = {
     "SYN": {
-        "mechanism": "TCP SYN Flood targets the stateful nature of the Transmission Control Protocol (RFC 793) 3-way handshake. The attacker transmits a rapid barrage of TCP SYN packets with spoofed source IP addresses or ignores subsequent server responses. Upon receiving each SYN packet, the victim allocates kernel memory for a Transmission Control Block (TCB) in the half-open SYN_RECV state and returns a SYN-ACK packet. Because the attacker never returns the final ACK, these half-open connections remain held until timeout, completely exhausting the operating system listen backlog queue (tcp_max_syn_backlog). Consequently, legitimate client SYN packets are silently dropped. Flow telemetry exhibits a severely skewed SYN-to-ACK packet ratio approaching infinity, repetitive minimal packet sizes of 40-60 bytes without payload, randomized ephemeral source ports, and sub-millisecond inter-arrival intervals.",
+        "mitre": "T1499.001",
+        "aliases": ["syn flood", "tcp syn", "half-open"],
+        "mechanism": "TCP SYN Flood targets the stateful nature of the Transmission Control Protocol (RFC 793) 3-way handshake. The attacker transmits a rapid barrage of TCP SYN packets with spoofed source IP addresses or ignores subsequent server responses. Upon receiving each SYN packet, the victim allocates kernel memory for a Transmission Control Block (TCB) in the half-open SYN_RECV state and returns a SYN-ACK packet. Because the attacker never returns the final ACK, these half-open connections remain held until timeout, completely exhausting the operating system listen backlog queue (tcp_max_syn_backlog). Flow telemetry exhibits a severely skewed SYN-to-ACK packet ratio approaching infinity, repetitive minimal packet sizes of 40-60 bytes without payload, randomized ephemeral source ports, and sub-millisecond inter-arrival intervals.",
         "port": 80,
         "protocol": "TCP",
         "factor": "N/A",
@@ -12,7 +17,9 @@ KNOWLEDGE = {
         "tc": "tc qdisc add dev eth0 root handle 1: htb default 10\ntc class add dev eth0 parent 1: classid 1:10 htb rate 50mbit ceil 100mbit"
     },
     "UDP": {
-        "mechanism": "Volumetric UDP Flood abuses the connectionless nature of the User Datagram Protocol (RFC 768). The adversary inundates targeted host interfaces or randomized high ports (1024-65535) with massive volumes of UDP datagrams. Because UDP lacks handshaking or congestion control, the victim operating system must process incoming packet headers, check for listening sockets across its protocol port table, and when no listening application exists, generate and transmit an ICMP Destination Unreachable (Port Unreachable, Type 3 Code 3) packet. This process rapidly exhausts CPU cycles via software interrupts (softirqs), saturates kernel socket receive buffers (sk_buff), and completely consumes physical network link bandwidth. Telemetry indicates a drastic surge in packet rate (PPS) and byte rate (BPS), zero TCP flag presence, uniformly distributed destination ports, and near-zero inter-packet arrival jitter.",
+        "mitre": "T1498.001",
+        "aliases": ["udp flood", "drdos_udp", "volumetric udp"],
+        "mechanism": "Volumetric UDP Flood abuses the connectionless nature of the User Datagram Protocol (RFC 768). The adversary inundates targeted host interfaces or randomized high ports (1024-65535) with massive volumes of UDP datagrams. Because UDP lacks handshaking or congestion control, the victim OS checks listening sockets and emits ICMP Port Unreachable packets, rapidly exhausting CPU softirqs, sk_buff receive buffers, and physical link bandwidth. Telemetry indicates a drastic surge in PPS and BPS, zero TCP flags, uniformly distributed destination ports, and near-zero inter-packet arrival jitter.",
         "port": 80,
         "protocol": "UDP",
         "factor": "1x",
@@ -22,7 +29,9 @@ KNOWLEDGE = {
         "tc": "tc filter add dev eth0 protocol ip parent 1:0 prio 1 u32 match ip protocol 17 0xff flowid 1:10"
     },
     "UDP-Lag": {
-        "mechanism": "UDP-Lag (also known as packet stuttering or desynchronization flooding) is an evasive denial-of-service attack specifically tailored against real-time UDP-based interactive services such as online gaming, VoIP (RTP), and streaming. Attackers craft bursts of oversized UDP packets near or exceeding the Maximum Transmission Unit (MTU), often triggering IP fragmentation (RFC 791). By interleaving high-frequency micro-bursts with intermittent pauses, the attack avoids steady-state rate-limiting thresholds while inducing massive buffer bloat, queue delay, and severe packet loss inside the operating system network stack. As a result, connection buffers overflow, real-time UDP state tracking desynchronizes, and interactive sessions experience unbearable latency spikes and timeouts. Telemetry reveals anomalous burstiness in packet arrival variance, packet lengths fluctuating between 1400 and 1500 bytes, and significant packet reordering.",
+        "mitre": "T1498.001",
+        "aliases": ["udplag", "udp lag", "packet stuttering"],
+        "mechanism": "UDP-Lag (packet stuttering or desynchronization flooding) targets real-time UDP interactive services such as gaming, VoIP, and streaming. Attackers craft bursts of oversized UDP packets near or exceeding MTU, often triggering IP fragmentation (RFC 791). Interleaving high-frequency micro-bursts with intermittent pauses evades steady-state rate limits while inducing buffer bloat, queue delay, and packet loss. Telemetry reveals high variance in packet arrival intervals (IAT Std) and packet lengths near 1400-1500 bytes.",
         "port": 80,
         "protocol": "UDP",
         "factor": "1x",
@@ -32,7 +41,9 @@ KNOWLEDGE = {
         "tc": "tc filter add dev eth0 protocol ip parent 1:0 prio 1 u32 match ip protocol 17 0xff match u16 0x0578 0xffff at 2 flowid 1:10"
     },
     "ICMP": {
-        "mechanism": "ICMP Echo Flood (Ping Flood) saturates network links and host compute resources by transmitting an overwhelming volume of ICMP Echo Request packets (RFC 792, Type 8 Code 0). The victim host kernel is obligated to process each incoming request at the operating system network layer and generate a corresponding ICMP Echo Reply (Type 0 Code 0). When launched at volumetric scale, incoming packet processing triggers extreme CPU interrupt handling overhead, saturates network interface card (NIC) ring buffers, and starves outbound bandwidth. Historical variants such as Smurf attacks amplify this impact by broadcasting requests to directed subnet broadcast addresses with spoofed victim source IPs. NetFlow signatures demonstrate high PPS with exclusively protocol number 1, identical payload byte sequences, uniform packet sizes (typically 64, 84, or 1000+ bytes), and equal bidirectional packet generation requirements.",
+        "mitre": "T1498.001",
+        "aliases": ["ping flood", "icmp flood", "smurf"],
+        "mechanism": "ICMP Echo Flood (Ping Flood) saturates network links and host compute resources with overwhelming ICMP Echo Request packets (RFC 792, Type 8 Code 0). The victim kernel processes each request and generates an ICMP Echo Reply (Type 0 Code 0), triggering CPU interrupt saturation and NIC ring buffer exhaustion. Flow signatures show high PPS on protocol 1 with uniform packet sizes.",
         "port": 0,
         "protocol": "ICMP",
         "factor": "1x",
@@ -42,7 +53,9 @@ KNOWLEDGE = {
         "tc": "tc filter add dev eth0 protocol ip parent 1:0 prio 1 u32 match ip protocol 1 0xff flowid 1:10"
     },
     "DNS": {
-        "mechanism": "Distributed Reflection Denial of Service (DrDoS) DNS Amplification exploits publicly accessible open recursive DNS resolvers (RFC 1035). The attacker sends small DNS query packets (approx. 40-60 bytes) with the source IP address spoofed to match the victim target. Queries typically request ANY, large TXT, or DNSSEC-enabled Resource Records (EDNS0, RFC 6891) for specifically registered domains. The open DNS resolvers process the legitimate requests and return bloated DNS response packets ranging from 1,500 to 4,000+ bytes directly to the victim target IP. This generates a massive amplification factor of 28x to 54x, turning modest botnet upstream bandwidth into tens or hundreds of gigabits of inbound traffic. NetFlow telemetry exhibits heavy inbound UDP traffic originating exclusively from source port 53, packet lengths frequently clamped at MTU thresholds (1400-1500 bytes), and high byte-to-packet ratio.",
+        "mitre": "T1498.002",
+        "aliases": ["drdos_dns", "dns amplification", "edns0"],
+        "mechanism": "DrDoS DNS Amplification exploits open recursive DNS resolvers (RFC 1035, EDNS0 RFC 6891). Attackers send small 40-60 byte ANY/TXT/DNSSEC queries with spoofed victim source IP; resolvers return 1500-4000+ byte responses directly to the victim (28x-54x amplification). Telemetry exhibits heavy UDP traffic associated with port 53, MTU-clamped packet lengths, and extreme byte asymmetry.",
         "port": 53,
         "protocol": "UDP",
         "factor": "28x-54x",
@@ -52,7 +65,9 @@ KNOWLEDGE = {
         "tc": "tc filter add dev eth0 protocol ip parent 1:0 prio 1 u32 match ip sport 53 0xffff flowid 1:10"
     },
     "NTP": {
-        "mechanism": "DrDoS NTP Amplification exploits vulnerable Network Time Protocol daemons (RFC 5905) running obsolete versions supporting the private mode 7 monlist diagnostic command (CVE-2013-5211). The attacker transmits a tiny 8-byte UDP query packet containing the monlist command to open NTP servers worldwide, spoofing the victim target IP. The NTP daemon responds with up to 100 consecutive UDP packets containing telemetry records of the last 600 clients that queried the time server. This creates an extraordinary amplification factor reaching 556x to 1,000x, allowing low-powered attackers to completely overwhelm enterprise transit links. Traffic signatures show incoming UDP flows originating from UDP source port 123, containing fragmented datagrams with constant payloads of 440-482 bytes, and rapid bursts per individual reflector IP.",
+        "mitre": "T1498.002",
+        "aliases": ["drdos_ntp", "ntp amplification", "monlist"],
+        "mechanism": "DrDoS NTP Amplification exploits NTP daemons (RFC 5905) supporting the private mode 7 monlist diagnostic command (CVE-2013-5211). An 8-byte spoofed query triggers up to 100 consecutive 440-482 byte UDP packets per reflector (556x-1000x amplification). Telemetry shows concentrated UDP port 123 flows with constant ~468 byte payloads and rapid bursts.",
         "port": 123,
         "protocol": "UDP",
         "factor": "556x-1000x",
@@ -62,7 +77,9 @@ KNOWLEDGE = {
         "tc": "tc filter add dev eth0 protocol ip parent 1:0 prio 1 u32 match ip sport 123 0xffff flowid 1:10"
     },
     "SNMP": {
-        "mechanism": "Simple Network Management Protocol (SNMP) Reflection Amplification leverages public or misconfigured SNMP agents (RFC 1157, RFC 3416) on UDP port 161 with default community strings such as 'public' or 'private'. Attackers send small GetBulkRequest or GetNextRequest packets specifying high max-repetitions, with spoofed victim source IPs. The reflector agent walks its entire Management Information Base (MIB) tree, returning serialized device status tables, interface statistics, and routing data in bloated response packets. This results in an amplification factor between 6x and 11x. Telemetry demonstrates UDP flows originating from source port 161, elevated packet payload sizes often fragmented across multiple packets, and steady high-bandwidth throughput targeting victim services.",
+        "mitre": "T1498.002",
+        "aliases": ["drdos_snmp", "snmp reflection", "getbulk"],
+        "mechanism": "SNMP Reflection Amplification leverages public SNMP agents (RFC 1157, RFC 3416) on UDP port 161 with default community strings ('public'). Spoofed GetBulkRequest queries return full MIB trees (6x-11x amplification). Telemetry shows sustained UDP port 161 flows with elevated payload sizes.",
         "port": 161,
         "protocol": "UDP",
         "factor": "6x-11x",
@@ -72,7 +89,9 @@ KNOWLEDGE = {
         "tc": "tc filter add dev eth0 protocol ip parent 1:0 prio 1 u32 match ip sport 161 0xffff flowid 1:10"
     },
     "SSDP": {
-        "mechanism": "Simple Service Discovery Protocol (SSDP) Amplification exploits Universal Plug and Play (UPnP) devices exposed to the public Internet on UDP port 1900. Threat actors forge victim IP addresses and broadcast M-SEARCH discovery queries with search targets such as 'ssdp:all' or 'upnp:rootdevice'. Home routers, smart TVs, and IoT endpoints respond by returning detailed device descriptions, XML service schemas, and location headers. This yields an amplification factor of approximately 30x. Network telemetry reveals volumetric UDP streams originating from ephemeral external hosts via UDP source port 1900, with ASCII HTTP-like headers (HTTP/1.1 200 OK, ST:, USN:, LOCATION:) in the payload, creating severe edge firewall connection state exhaustion.",
+        "mitre": "T1498.002",
+        "aliases": ["drdos_ssdp", "upnp", "m-search"],
+        "mechanism": "SSDP Amplification exploits UPnP devices exposed on UDP port 1900. Forged M-SEARCH discovery requests ('ssdp:all') elicit verbose HTTP-like XML device descriptions (~30x amplification). Telemetry shows volumetric UDP port 1900 streams containing HTTP/1.1 200 OK and LOCATION headers over UDP.",
         "port": 1900,
         "protocol": "UDP",
         "factor": "30x",
@@ -82,7 +101,9 @@ KNOWLEDGE = {
         "tc": "tc filter add dev eth0 protocol ip parent 1:0 prio 1 u32 match ip sport 1900 0xffff flowid 1:10"
     },
     "LDAP": {
-        "mechanism": "Connectionless Lightweight Directory Access Protocol (CLDAP) Reflection abuses Microsoft Active Directory domain controllers and public LDAP servers operating on UDP port 389 (RFC 2251, RFC 4511). Attackers dispatch a small search request (approx. 50-70 bytes) querying rootDSE base object attributes with filter '(&(objectClass=*))', spoofing the victim target IP address. The domain controller responds with comprehensive enterprise directory metadata, configuration partitions, and naming contexts totaling thousands of bytes, achieving an amplification ratio of 46x to 55x. NetFlow characteristics display concentrated UDP traffic from source port 389 with large average packet sizes (1200-1400 bytes), high byte rate vs packet rate ratios, and rapid saturation of victim access routers.",
+        "mitre": "T1498.002",
+        "aliases": ["drdos_ldap", "cldap", "ldap amplification"],
+        "mechanism": "CLDAP Reflection abuses public LDAP/Active Directory services on UDP port 389 (RFC 2251, RFC 4511). Small ~60-byte rootDSE search requests reflect multi-kilobyte directory metadata (46x-55x amplification). Telemetry shows concentrated UDP port 389 traffic with large average packet sizes (1200-1400 bytes) and extreme byte/packet ratios.",
         "port": 389,
         "protocol": "UDP",
         "factor": "46x-55x",
@@ -92,7 +113,9 @@ KNOWLEDGE = {
         "tc": "tc filter add dev eth0 protocol ip parent 1:0 prio 1 u32 match ip sport 389 0xffff flowid 1:10"
     },
     "MSSQL": {
-        "mechanism": "Microsoft SQL Server Resolution Protocol (MC-SQLR) Amplification exploits the SQL Server Browser service listening on UDP port 1434. Attackers transmit a single 1-byte request packet containing opcode 0x02 (CLNT_BCAST_EX) with the spoofed source IP of the target victim. The SQL Server Resolution service responds with a detailed text string describing all active SQL Server instances, service names, named pipes, and TCP port configurations. This generates a reflection amplification factor of 25x. Network signatures show incoming UDP datagrams originating from source port 1434 directed to arbitrary destination ports, containing semi-colon delimited instance attributes, causing state table depletion and transit congestion.",
+        "mitre": "T1498.002",
+        "aliases": ["drdos_mssql", "mc-sqlr", "sql browser"],
+        "mechanism": "Microsoft SQL Server Resolution Protocol (MC-SQLR) Amplification abuses SQL Server Browser on UDP port 1434. A 1-byte opcode 0x02 request reflects semicolon-delimited instance metadata (25x amplification). Telemetry shows volumetric UDP port 1434 flows directed at victim ports.",
         "port": 1434,
         "protocol": "UDP",
         "factor": "25x",
@@ -102,7 +125,9 @@ KNOWLEDGE = {
         "tc": "tc filter add dev eth0 protocol ip parent 1:0 prio 1 u32 match ip sport 1434 0xffff flowid 1:10"
     },
     "NetBIOS": {
-        "mechanism": "NetBIOS Name Service (NBNS) Reflection attacks exploit Windows and Samba file-sharing hosts exposing UDP port 137 to the WAN (RFC 1002). Threat actors forge the victim IP and send a 50-byte Node Status Query using a wildcard name query (*\\x00). The target NetBIOS servers reply with extensive tables enumerating host workgroups, computer names, MAC addresses, and adapter configurations spanning several hundred bytes. This achieves an amplification factor of 4x to 5x. Traffic metrics indicate continuous UDP packets originating from port 137 with uniform byte sizes between 250 and 450 bytes, causing degradation in edge router forwarding planes.",
+        "mitre": "T1498.002",
+        "aliases": ["drdos_netbios", "nbns"],
+        "mechanism": "NetBIOS Name Service (NBNS) Reflection exploits UDP port 137 (RFC 1002). Forged 50-byte wildcard Node Status Queries elicit 250-450 byte workgroup/host tables (4x-5x amplification). Telemetry shows sustained UDP port 137 traffic with uniform payload sizes.",
         "port": 137,
         "protocol": "UDP",
         "factor": "4x-5x",
@@ -112,7 +137,9 @@ KNOWLEDGE = {
         "tc": "tc filter add dev eth0 protocol ip parent 1:0 prio 1 u32 match ip sport 137 0xffff flowid 1:10"
     },
     "PortMap": {
-        "mechanism": "Open Network Computing Remote Procedure Call (ONC RPC) Portmapper / rpcbind reflection abuses UDP port 111 (RFC 1833). Attackers send small GetPort or Dump queries (approx. 40 bytes) with spoofed victim source IPs. The rpcbind daemon returns the full catalogue of registered RPC services (NFS, mountd, statd, ypserv) running on the host along with their port and protocol bindings. Depending on the density of installed services, amplification factors range from 7x to 28x. Telemetry demonstrates sustained high-volume UDP traffic from source port 111 with large, frequently fragmented datagrams, causing severe downstream link congestion and packet drops.",
+        "mitre": "T1498.002",
+        "aliases": ["portmap", "portmapper", "rpcbind", "onc rpc"],
+        "mechanism": "ONC RPC Portmapper / rpcbind reflection abuses UDP port 111 (RFC 1833). Spoofed ~40-byte Dump/GetPort queries reflect the full table of registered RPC services (7x-28x amplification). Telemetry demonstrates sustained UDP port 111 traffic with large or fragmented datagrams.",
         "port": 111,
         "protocol": "UDP",
         "factor": "7x-28x",
@@ -122,7 +149,9 @@ KNOWLEDGE = {
         "tc": "tc filter add dev eth0 protocol ip parent 1:0 prio 1 u32 match ip sport 111 0xffff flowid 1:10"
     },
     "TFTP": {
-        "mechanism": "Trivial File Transfer Protocol (TFTP) Amplification exploits misconfigured, publicly accessible TFTP servers running over UDP port 69 (RFC 1350). Because TFTP has no authentication or handshake mechanisms, an attacker transmits a small Read Request (RRQ) packet specifying common system files (e.g. boot.img, firmware, or config files) with the spoofed source IP of the victim. The TFTP server responds by transmitting the requested file in a sequence of 516-byte UDP datagrams to the victim. This yields an effective amplification ratio of up to 60x. Flow telemetry exhibits UDP streams originating from dynamic server ports following initial contact on port 69, characterized by repeated identical payload blocks and rapid transmission bursts.",
+        "mitre": "T1498.002",
+        "aliases": ["tftp amplification", "tftp flood"],
+        "mechanism": "Trivial File Transfer Protocol (TFTP) Amplification abuses unauthenticated TFTP servers on UDP port 69 (RFC 1350). Spoofed Read Request (RRQ) packets elicit sequences of 516-byte UDP data blocks (up to 60x amplification). Telemetry shows repeated uniform-size UDP bursts initiated via port 69.",
         "port": 69,
         "protocol": "UDP",
         "factor": "60x",
@@ -132,7 +161,9 @@ KNOWLEDGE = {
         "tc": "tc filter add dev eth0 protocol ip parent 1:0 prio 1 u32 match ip sport 69 0xffff flowid 1:10"
     },
     "HTTP": {
-        "mechanism": "Layer 7 HTTP Floods abuse legitimate application-layer protocols (HTTP/1.1, HTTP/2) over TCP ports 80 or 443 to exhaust web application and database infrastructure. Variants include High-Rate GET/POST Floods (Hulk, HTTP GET Flood) that generate thousands of requests with dynamic query parameters to bypass server caching, as well as Low-and-Slow attacks (Slowloris, Slowbody/R-U-Dead-Yet). Slowloris sends partial HTTP request headers ending with single '\\r\\n' instead of '\\r\\n\\r\\n' at calculated intervals, holding web server thread and worker pools open indefinitely until connection limits (MaxRequestWorkers) are reached. Slowbody transmits legitimate POST headers declaring a huge Content-Length (e.g. 4096 bytes) but streams the message body at excruciatingly slow rates (1 byte every 10-30 seconds). Both vectors exhaust application concurrency limits, connection pools, and database threads with minimal network bandwidth.",
+        "mitre": "T1499.002",
+        "aliases": ["http flood", "hulk", "slowloris", "goldeneye", "slowhttptest"],
+        "mechanism": "Layer 7 HTTP Floods abuse HTTP/1.1 or HTTP/2 over TCP ports 80/443 to exhaust web worker pools and backend databases. Includes high-rate GET/POST floods (Hulk) and low-and-slow attacks (Slowloris, Slowbody) that hold connections open indefinitely with partial headers or trickle-fed bodies.",
         "port": 80,
         "protocol": "TCP",
         "factor": "N/A",
@@ -141,8 +172,70 @@ KNOWLEDGE = {
         "cisco": "ip http max-connections 50\naccess-list 101 permit tcp any host <VIP> eq 80",
         "tc": "tc filter add dev eth0 protocol ip parent 1:0 prio 1 u32 match ip dport 80 0xffff flowid 1:10"
     },
+    "Brute_Force": {
+        "mitre": "T1110",
+        "aliases": ["brute force", "ftp-patator", "ssh-patator", "credential stuffing"],
+        "mechanism": "Authentication Brute Force (MITRE T1110) repeatedly submits credential pairs against SSH (TCP/22), FTP (TCP/21), or HTTP login endpoints. Flow telemetry exhibits many short-lived bidirectional TCP sessions from a single source IP with repetitive small request/response sizes, frequent FIN/RST teardowns, and steady connection cadence.",
+        "port": 22,
+        "protocol": "TCP",
+        "factor": "N/A",
+        "ebpf": "bpf_table_insert(blacklist_map, src_ip, ttl);",
+        "iptables": "iptables -A INPUT -p tcp --dport 22 -m state --state NEW -m recent --set\niptables -A INPUT -p tcp --dport 22 -m state --state NEW -m recent --update --seconds 60 --hitcount 6 -j DROP",
+        "cisco": "login block-for 120 attempts 5 within 60",
+        "tc": "tc filter add dev eth0 protocol ip parent 1:0 prio 1 u32 match ip dport 22 0xffff flowid 1:10"
+    },
+    "Web_Attack": {
+        "mitre": "T1190",
+        "aliases": ["web attack", "sqli", "xss", "sql injection"],
+        "mechanism": "Web Application Attacks (MITRE T1190: SQL Injection, Cross-Site Scripting, Web Brute Force) target HTTP/HTTPS endpoints (TCP/80, 443, 8080) with crafted URI parameters or POST bodies. Telemetry shows asymmetric application payloads, elevated forward packet lengths, and repeated short flows targeting web ports.",
+        "port": 443,
+        "protocol": "TCP",
+        "factor": "N/A",
+        "ebpf": "bpf_table_insert(blacklist_map, src_ip, ttl);",
+        "iptables": "iptables -A INPUT -p tcp -m multiport --dports 80,443 -m connlimit --connlimit-above 40 -j DROP",
+        "cisco": "access-list 101 deny tcp host <SRC_IP> any eq 80\naccess-list 101 deny tcp host <SRC_IP> any eq 443",
+        "tc": "tc filter add dev eth0 protocol ip parent 1:0 prio 1 u32 match ip dport 443 0xffff flowid 1:10"
+    },
+    "Botnet": {
+        "mitre": "T1071",
+        "aliases": ["bot", "c2", "command and control", "botnet flood"],
+        "mechanism": "Botnet C2 & Coordinated Flooding (MITRE T1071/T1498) involves compromised hosts beaconing to command-and-control servers or executing synchronized multi-source floods across a /24 or broader subnet cluster. Telemetry reveals periodic low-variance inter-arrival beacons or synchronized multi-IP attack bursts targeting the same destination port.",
+        "port": 8080,
+        "protocol": "TCP",
+        "factor": "Distributed",
+        "ebpf": "bpf_table_insert(blacklist_map, src_ip, ttl);",
+        "iptables": "iptables -A INPUT -s <SUBNET_CIDR> -j DROP",
+        "cisco": "access-list 101 deny ip <SUBNET> <WILDCARD> any",
+        "tc": "tc filter add dev eth0 protocol ip parent 1:0 prio 1 u32 match ip src <SRC_IP> flowid 1:10"
+    },
+    "DDoS": {
+        "mitre": "T1498",
+        "aliases": ["volumetric ddos", "webddos", "distributed denial of service", "multi-vector ddos"],
+        "mechanism": "Generic Volumetric / Multi-Vector DDoS (MITRE T1498) combines high-rate packet and byte floods from distributed sources to saturate bandwidth, NIC queues, or connection state tables. Telemetry exhibits extreme PPS/BPS, high forward-to-backward packet asymmetry, and correlated subnet activity.",
+        "port": 0,
+        "protocol": "ANY",
+        "factor": "High",
+        "ebpf": "bpf_table_insert(blacklist_map, src_ip, ttl);",
+        "iptables": "iptables -A INPUT -s <SRC_IP> -j DROP",
+        "cisco": "access-list 101 deny ip host <SRC_IP> any",
+        "tc": "tc filter add dev eth0 protocol ip parent 1:0 prio 1 u32 match ip src <SRC_IP> flowid 1:10"
+    },
+    "PortScan": {
+        "mitre": "T1046",
+        "aliases": ["port scan", "reconnaissance", "nmap", "vertical scan", "horizontal scan"],
+        "mechanism": "Port Scanning (MITRE T1046, RFC 793/768) probes sequential or randomized destination ports to enumerate listening services. Characteristics include 1-2 packet probes (fwd_pkts=1, bwd_pkts=0 or immediate RST), near-zero flow duration, zero payload, and high port diversity from a single source IP.",
+        "port": 0,
+        "protocol": "ANY",
+        "factor": "N/A",
+        "ebpf": "bpf_table_insert(blacklist_map, src_ip, ttl);",
+        "iptables": "iptables -A INPUT -p tcp --tcp-flags ALL NONE -j DROP\niptables -A INPUT -p tcp --tcp-flags ALL ALL -j DROP\niptables -A INPUT -m recent --name portscan --set\niptables -A INPUT -m recent --name portscan --rcheck --seconds 60 --hitcount 10 -j DROP",
+        "cisco": "ip access-list extended RECON_BLOCK\ndeny ip host <SRC_IP> any",
+        "tc": "tc filter add dev eth0 protocol ip parent 1:0 prio 1 u32 match ip src <SRC_IP> flowid 1:10"
+    },
     "Zero-Day": {
-        "mechanism": "Zero-Day anomalous traffic represents novel, unclassified denial-of-service vectors or multi-vector blending techniques that deviate from standard baseline distributions. Identified by unsupervised anomaly detection models (e.g. Isolation Forest) based on multi-dimensional feature space skew (extreme packet inter-arrival variance, unprecedented header flag combinations, asymmetric payload entropy, or protocol-violating packet structures). These attacks aim to bypass conventional signature-based intrusion detection systems and edge firewalls. Flow telemetry exhibits persistent deviations in multiple statistical NetFlow metrics without matching established RFC attack signatures, requiring automated sandbox inspection, dynamic rate limiting, and adaptive rule synthesis.",
+        "mitre": "T1498",
+        "aliases": ["zero day", "zeroday", "unknown", "anomaly", "novel"],
+        "mechanism": "Zero-Day anomalous traffic represents novel or blended denial-of-service vectors deviating sharply from the benign statistical baseline (Isolation Forest outlier). Telemetry shows strong multi-feature z-score skew without matching a single known signature, requiring evidence-grounded forensic verification before permanent classification or unban.",
         "port": 0,
         "protocol": "ANY",
         "factor": "Unknown",
@@ -152,7 +245,9 @@ KNOWLEDGE = {
         "tc": "tc filter add dev eth0 protocol ip parent 1:0 prio 1 u32 match ip src <SRC_IP> flowid 1:10"
     },
     "Benign": {
-        "mechanism": "Legitimate benign network traffic conforming to standard Internet Engineering Task Force (IETF) RFC protocol specifications. Exhibits full bidirectional transport-layer handshakes (complete 3-way TCP SYN, SYN-ACK, ACK cycles and proper FIN/RST terminations), natural Poisson or self-similar packet inter-arrival time distributions, balanced upload and download byte ratios, valid application-layer headers, and standard MTU payload lengths. Flow completion times reflect normal user interaction patterns, and no repetitive anomalies or spoofing traits are present. Telemetry indicates legitimate application communication suitable for immediate forwarding (XDP_PASS or ACCEPT).",
+        "mitre": "NONE",
+        "aliases": ["normal", "legitimate", "clean", "false positive"],
+        "mechanism": "Legitimate benign network traffic conforming to IETF RFC specifications. Exhibits complete bidirectional transport handshakes (SYN, SYN-ACK, ACK and proper FIN/RST teardown), natural inter-arrival variance, balanced upload/download bytes, and absence of coordinated botnet clustering.",
         "port": 0,
         "protocol": "ANY",
         "factor": "1x",
@@ -160,72 +255,116 @@ KNOWLEDGE = {
         "iptables": "iptables -A INPUT -s <SRC_IP> -j ACCEPT",
         "cisco": "access-list 101 permit ip host <SRC_IP> any",
         "tc": "tc filter add dev eth0 protocol ip parent 1:0 prio 1 u32 match ip src <SRC_IP> flowid 1:1"
-    },
-    "PortScan": {
-        "mechanism": "Port Scanning (Reconnaissance, RFC 793, RFC 768) is a network probing technique used by adversaries or automated scanners to discover active listening services, open ports, and firewall filtering rules. Scanners transmit sequential or randomized probes across multiple destination ports (vertical scan) or across multiple subnet hosts (horizontal scan). Characteristics include single-packet or low-packet probes (fwd_pkts=1, bwd_pkts=0 or TCP RST/ICMP Port Unreachable), negligible flow duration (0.0 ms), absence of application session payloads, and rapid probing across diverse port targets. Individual probes to service ports (such as UDP port 111 or port 161) without sustained volume or handshake completion indicate port reconnaissance rather than volumetric reflection DDoS.",
-        "port": 0,
-        "protocol": "ANY",
-        "factor": "N/A",
-        "ebpf": "bpf_table_insert(blacklist_map, src_ip, ttl);",
-        "iptables": "iptables -A INPUT -p tcp --tcp-flags ALL NONE -j DROP\niptables -A INPUT -p tcp --tcp-flags ALL ALL -j DROP\niptables -A INPUT -m recent --name portscan --set\niptables -A INPUT -m recent --name portscan --rcheck --seconds 60 --hitcount 10 -j DROP",
-        "cisco": "ip access-list extended RECON_BLOCK\ndeny ip host <SRC_IP> any\nrate-limit input 100000 1000 2000 conform-action transmit exceed-action drop",
-        "tc": "tc filter add dev eth0 protocol ip parent 1:0 prio 1 u32 match ip src <SRC_IP> flowid 1:10"
     }
 }
 
+
+def _tokens(text):
+    return re.findall(r"[a-z0-9]+", str(text).lower())
+
+
+def _build_index():
+    docs = {}
+    df = {}
+    for name, data in KNOWLEDGE.items():
+        parts = [
+            name,
+            data.get("mitre", ""),
+            data.get("protocol", ""),
+            str(data.get("port", "")),
+            " ".join(data.get("aliases", [])),
+            data.get("mechanism", "")
+        ]
+        toks = _tokens(" ".join(parts))
+        docs[name] = toks
+        for tok in set(toks):
+            df[tok] = df.get(tok, 0) + 1
+    avg = sum(len(v) for v in docs.values()) / max(len(docs), 1)
+    return docs, df, avg
+
+
+_DOCS, _DF, _AVG = _build_index()
+
+
+def _bm25(query):
+    qtoks = _tokens(query)
+    if not qtoks:
+        return "Zero-Day", 0.0
+    total = len(_DOCS)
+    best = ("Zero-Day", 0.0)
+    k1 = 1.5
+    b = 0.75
+    for name, toks in _DOCS.items():
+        if not toks:
+            continue
+        score = 0.0
+        dl = len(toks)
+        counts = {}
+        for t in toks:
+            counts[t] = counts.get(t, 0) + 1
+        for qt in qtoks:
+            tf = counts.get(qt, 0)
+            if tf == 0:
+                continue
+            df = _DF.get(qt, 0)
+            idf = math.log(1.0 + (total - df + 0.5) / (df + 0.5))
+            num = tf * (k1 + 1.0)
+            den = tf + k1 * (1.0 - b + b * (dl / max(_AVG, 1.0)))
+            score += idf * (num / den)
+        if score > best[1]:
+            best = (name, score)
+    return best
+
+
 def _resolve_entry(attack):
-    key = str(attack).strip()
+    key = str(attack or "").strip()
     if key in KNOWLEDGE:
         return key, KNOWLEDGE[key]
-    clean_key = key.lower().replace(" ", "").replace("_", "").replace("-", "")
+
+    clean = key.lower().replace(" ", "").replace("_", "").replace("-", "")
     for name, data in KNOWLEDGE.items():
-        clean_name = name.lower().replace(" ", "").replace("_", "").replace("-", "")
-        if clean_name == clean_key:
+        cname = name.lower().replace(" ", "").replace("_", "").replace("-", "")
+        if cname == clean:
             return name, data
-    import re
-    port_match = re.search(
-        r'\b(\d{1,5})\b',
-        key
-    )
+        for alias in data.get("aliases", []):
+            calias = alias.lower().replace(" ", "").replace("_", "").replace("-", "")
+            if calias == clean:
+                return name, data
+
+    port_match = re.search(r'\b(\d{1,5})\b', key)
     if port_match:
-        target_port = int(port_match.group(1))
-        if target_port > 0 and target_port != 80:
+        port = int(port_match.group(1))
+        if port > 0 and port != 80:
             for name, data in KNOWLEDGE.items():
-                if data.get("port") == target_port:
+                if data.get("port") == port:
                     return name, data
-    for name, data in KNOWLEDGE.items():
-        clean_name = name.lower().replace(" ", "").replace("_", "").replace("-", "")
-        if clean_name in clean_key:
-            return name, data
-    for name, data in KNOWLEDGE.items():
-        if key.lower() in data.get("mechanism", "").lower():
-            return name, data
+
+    name, score = _bm25(key)
+    if score > 0.0:
+        return name, KNOWLEDGE[name]
+
     return "Zero-Day", KNOWLEDGE["Zero-Day"]
 
-def lookup_mechanism(
-    attack,
-    *extra
-):
+
+def lookup_mechanism(attack, *extra):
     query = f"{attack} {' '.join(str(x) for x in extra)}".strip()
     name, entry = _resolve_entry(query)
     payload = dict(entry)
     payload["label"] = name
     return json.dumps(payload)
 
-def lookup_mitigation(
-    attack,
-    device="ebpf"
-):
+
+def lookup_mitigation(attack, device="ebpf"):
     name, entry = _resolve_entry(attack)
-    dev = device.lower()
+    dev = str(device).lower()
     if dev in entry:
         return entry[dev]
     return entry.get("ebpf", "")
 
-def lookup_description(
-    attack,
-    *extra
-):
+
+def lookup_description(attack, *extra):
     query = f"{attack} {' '.join(str(x) for x in extra)}".strip()
     name, entry = _resolve_entry(query)
-    return f"[{name}] {entry.get('mechanism', '')}"
+    mitre = entry.get("mitre", "")
+    tag = f"[{name} | {mitre}]" if mitre and mitre != "NONE" else f"[{name}]"
+    return f"{tag} {entry.get('mechanism', '')}"

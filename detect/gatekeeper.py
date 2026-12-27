@@ -54,10 +54,16 @@ ROOT_DIR = os.path.abspath(
 if ROOT_DIR not in sys.path:
     sys.path.insert(0, ROOT_DIR)
 
+from common.config import load as load_cfg
+from common.storage import bump
+
 try:
     from prevent.enforcer import Enforcer, Signature
 except ImportError:
     from enforcer import Enforcer, Signature
+
+CFG = load_cfg()
+DET = CFG.get("detection", {})
 
 
 PROTO_NAMES = {
@@ -111,9 +117,9 @@ def parse_args():
     parser.add_argument(
         '-i',
         '--interface',
-        required=True,
+        default=DET.get('interface', 'eth0'),
         metavar='IFACE',
-        help='Network interface to protect (e.g. eth0, ens4)'
+        help='Network interface to protect (default from config.yaml/.env)'
     )
 
     parser.add_argument(
@@ -636,8 +642,8 @@ def main():
     try:
         streamer = NFStreamer(
             source=interface,
-            active_timeout=1,
-            idle_timeout=1,
+            active_timeout=int(DET.get('active_timeout', 1)),
+            idle_timeout=int(DET.get('idle_timeout', 1)),
             statistical_analysis=True
         )
 
@@ -703,18 +709,24 @@ def main():
                     )
 
                     is_deep = bool(
-                        score < (offset - 0.08)
+                        score < (offset - float(DET.get('iso_margin', 0.08)))
                     )
 
                     has_flood = bool(
-                        (getattr(flow, 'bidirectional_syn_packets', 0) > 10 and getattr(flow, 'bidirectional_ack_packets', 0) == 0)
-                        or (getattr(flow, 'bidirectional_rst_packets', 0) > 20)
-                        or (rate > 1500.0)
+                        (getattr(flow, 'bidirectional_syn_packets', 0) > int(DET.get('flood_syn', 10)) and getattr(flow, 'bidirectional_ack_packets', 0) == 0)
+                        or (getattr(flow, 'bidirectional_rst_packets', 0) > int(DET.get('flood_rst', 20)))
+                        or (rate > float(DET.get('flood_pps', 1500.0)))
                     )
 
                     if is_deep and has_flood:
                         is_attack = True
                         reason = "Zero-Day"
+
+                if not is_attack:
+                    try:
+                        bump("benign_flows", 1.0)
+                    except Exception:
+                        pass
 
                 if is_attack:
                     if not enforcer.check_whitelist(flow.src_ip):

@@ -1,5 +1,6 @@
 import os
 import json
+import time
 import sqlite3
 import threading
 import ipaddress
@@ -94,6 +95,12 @@ def init(
                 rst_count INTEGER,
                 flow_duration_ms REAL,
                 flow_bytes_s REAL,
+                ml_conf REAL,
+                ml_entropy REAL,
+                top_preds TEXT,
+                iso_score REAL,
+                z_scores TEXT,
+                band TEXT,
                 audit_decision TEXT,
                 audit_classification TEXT,
                 audit_corrected_attack TEXT,
@@ -101,8 +108,79 @@ def init(
                 audit_steps INTEGER,
                 audit_history TEXT,
                 audit_payload TEXT,
+                override TEXT,
+                guard_note TEXT,
+                faithful REAL,
                 unbanned_processed INTEGER DEFAULT 0
             );
+            """
+        )
+
+        cur.execute("PRAGMA table_info(alerts);")
+        cols = {row["name"] for row in cur.fetchall()}
+        extra = [
+            ("ml_conf", "REAL"),
+            ("ml_entropy", "REAL"),
+            ("top_preds", "TEXT"),
+            ("iso_score", "REAL"),
+            ("z_scores", "TEXT"),
+            ("band", "TEXT"),
+            ("override", "TEXT"),
+            ("guard_note", "TEXT"),
+            ("faithful", "REAL"),
+        ]
+        for col, kind in extra:
+            if col not in cols:
+                cur.execute(f"ALTER TABLE alerts ADD COLUMN {col} {kind};")
+
+        cur.execute(
+            """
+            CREATE TABLE IF NOT EXISTS stats (
+                key TEXT PRIMARY KEY,
+                val REAL DEFAULT 0.0,
+                updated REAL
+            );
+            """
+        )
+
+        cur.execute(
+            """
+            CREATE TABLE IF NOT EXISTS actions (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                ts REAL,
+                kind TEXT,
+                ip TEXT,
+                payload TEXT,
+                done INTEGER DEFAULT 0
+            );
+            """
+        )
+
+        cur.execute(
+            """
+            CREATE TABLE IF NOT EXISTS samples (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                ts REAL,
+                label TEXT,
+                features TEXT,
+                conf REAL,
+                faithful REAL,
+                used INTEGER DEFAULT 0
+            );
+            """
+        )
+
+        cur.execute(
+            """
+            CREATE INDEX IF NOT EXISTS idx_actions_done
+            ON actions(done, id);
+            """
+        )
+
+        cur.execute(
+            """
+            CREATE INDEX IF NOT EXISTS idx_samples_used
+            ON samples(used, id);
             """
         )
 
@@ -355,6 +433,12 @@ def record(
                 rst_count,
                 flow_duration_ms,
                 flow_bytes_s,
+                ml_conf,
+                ml_entropy,
+                top_preds,
+                iso_score,
+                z_scores,
+                band,
                 audit_decision,
                 audit_classification,
                 audit_corrected_attack,
@@ -362,14 +446,20 @@ def record(
                 audit_steps,
                 audit_history,
                 audit_payload,
+                override,
+                guard_note,
+                faithful,
                 unbanned_processed
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
         """
 
         audit_obj = entry.get(
             "audit",
             {}
         )
+
+        preds = entry.get("top_preds")
+        zvals = entry.get("z_scores")
 
         cur.execute(
             query,
@@ -390,6 +480,12 @@ def record(
                 int(entry.get("rst_count", 0) or 0),
                 float(entry.get("flow_duration_ms", 0.0) or 0.0),
                 float(entry.get("flow_bytes_s", 0.0) or 0.0),
+                entry.get("ml_conf"),
+                entry.get("ml_entropy"),
+                json.dumps(preds) if preds is not None else None,
+                entry.get("iso_score"),
+                json.dumps(zvals) if zvals is not None else None,
+                entry.get("band"),
                 audit_obj.get("decision"),
                 audit_obj.get("classification"),
                 audit_obj.get("corrected_attack"),
@@ -397,6 +493,9 @@ def record(
                 audit_obj.get("steps", 0),
                 json.dumps(audit_obj.get("history", [])) if "history" in audit_obj else None,
                 json.dumps(audit_obj) if audit_obj else None,
+                audit_obj.get("override"),
+                audit_obj.get("guard_note"),
+                audit_obj.get("faithful"),
                 0
             )
         )
@@ -478,6 +577,10 @@ def audit(
             data
         )
 
+        override = data.get("override")
+        note = data.get("guard_note")
+        faithful = data.get("faithful")
+
         num_ts = float(
             ts or 0.0
         )
@@ -492,7 +595,10 @@ def audit(
                     audit_reason = ?,
                     audit_steps = ?,
                     audit_history = ?,
-                    audit_payload = ?
+                    audit_payload = ?,
+                    override = ?,
+                    guard_note = ?,
+                    faithful = ?
                 WHERE src_ip = ?
                   AND ABS(timestamp - ?) < 0.1;
                 """,
@@ -504,6 +610,9 @@ def audit(
                     steps,
                     hist,
                     payload,
+                    override,
+                    note,
+                    faithful,
                     ip,
                     num_ts
                 )
@@ -519,7 +628,10 @@ def audit(
                     audit_reason = ?,
                     audit_steps = ?,
                     audit_history = ?,
-                    audit_payload = ?
+                    audit_payload = ?,
+                    override = ?,
+                    guard_note = ?,
+                    faithful = ?
                 WHERE id = (
                     SELECT id FROM alerts
                     WHERE src_ip = ?
@@ -536,6 +648,9 @@ def audit(
                     steps,
                     hist,
                     payload,
+                    override,
+                    note,
+                    faithful,
                     ip
                 )
             )
@@ -607,8 +722,27 @@ def alerts(
             "ack_count": row["ack_count"],
             "rst_count": row["rst_count"],
             "flow_duration_ms": row["flow_duration_ms"],
-            "flow_bytes_s": row["flow_bytes_s"]
+            "flow_bytes_s": row["flow_bytes_s"],
+            "ml_conf": row["ml_conf"],
+            "ml_entropy": row["ml_entropy"],
+            "iso_score": row["iso_score"],
+            "band": row["band"],
+            "override": row["override"],
+            "guard_note": row["guard_note"],
+            "faithful": row["faithful"]
         }
+
+        if row["top_preds"]:
+            try:
+                entry["top_preds"] = json.loads(row["top_preds"])
+            except Exception:
+                pass
+
+        if row["z_scores"]:
+            try:
+                entry["z_scores"] = json.loads(row["z_scores"])
+            except Exception:
+                pass
 
         if row["audit_payload"]:
             try:
@@ -971,3 +1105,239 @@ def subnet(
         "targeted_ports": sorted(list(ports)),
         "is_distributed_cluster": bool(count >= 3)
     }
+
+
+def audited(ip, ts, path=DB_PATH):
+    init(path)
+    conn = connect(path)
+    cur = conn.cursor()
+    cur.execute(
+        """
+        SELECT 1 FROM alerts
+        WHERE src_ip = ?
+          AND ABS(timestamp - ?) < 0.1
+          AND audit_decision IS NOT NULL
+        LIMIT 1;
+        """,
+        (str(ip), float(ts or 0.0))
+    )
+    hit = cur.fetchone() is not None
+    cur.close()
+    conn.close()
+    return hit
+
+
+def bump(key, delta=1.0, path=DB_PATH):
+    init(path)
+    with LOCK:
+        conn = connect(path)
+        cur = conn.cursor()
+        now = time.time()
+        cur.execute(
+            """
+            INSERT INTO stats (key, val, updated)
+            VALUES (?, ?, ?)
+            ON CONFLICT(key) DO UPDATE SET
+                val = val + excluded.val,
+                updated = excluded.updated;
+            """,
+            (str(key), float(delta), now)
+        )
+        conn.commit()
+        cur.close()
+        conn.close()
+
+
+def metric(key, val, path=DB_PATH):
+    init(path)
+    with LOCK:
+        conn = connect(path)
+        cur = conn.cursor()
+        cur.execute(
+            """
+            INSERT INTO stats (key, val, updated)
+            VALUES (?, ?, ?)
+            ON CONFLICT(key) DO UPDATE SET
+                val = excluded.val,
+                updated = excluded.updated;
+            """,
+            (str(key), float(val), time.time())
+        )
+        conn.commit()
+        cur.close()
+        conn.close()
+
+
+def metrics(path=DB_PATH):
+    init(path)
+    conn = connect(path)
+    cur = conn.cursor()
+    cur.execute("SELECT key, val FROM stats;")
+    out = {
+        "benign_flows": 0,
+        "attack_flows": 0,
+        "xdp_drop_pkts": 0,
+        "xdp_pass_pkts": 0,
+        "xdp_drop_bytes": 0,
+        "xdp_rule_drops": 0,
+        "harms_blocked": 0
+    }
+    for row in cur.fetchall():
+        out[row["key"]] = row["val"]
+    cur.close()
+    conn.close()
+    return out
+
+
+def enqueue(kind, ip="", payload=None, path=DB_PATH):
+    init(path)
+    with LOCK:
+        conn = connect(path)
+        cur = conn.cursor()
+        raw = json.dumps(payload) if payload is not None else None
+        cur.execute(
+            """
+            INSERT INTO actions (ts, kind, ip, payload, done)
+            VALUES (?, ?, ?, ?, 0);
+            """,
+            (time.time(), str(kind), str(ip or ""), raw)
+        )
+        aid = cur.lastrowid
+        conn.commit()
+        cur.close()
+        conn.close()
+        return aid
+
+
+def pending(limit=100, path=DB_PATH):
+    init(path)
+    conn = connect(path)
+    cur = conn.cursor()
+    cur.execute(
+        """
+        SELECT id, ts, kind, ip, payload
+        FROM actions
+        WHERE done = 0
+        ORDER BY id ASC
+        LIMIT ?;
+        """,
+        (int(limit),)
+    )
+    items = []
+    for row in cur.fetchall():
+        data = None
+        if row["payload"]:
+            try:
+                data = json.loads(row["payload"])
+            except Exception:
+                data = row["payload"]
+        items.append({
+            "id": row["id"],
+            "ts": row["ts"],
+            "kind": row["kind"],
+            "ip": row["ip"],
+            "payload": data
+        })
+    cur.close()
+    conn.close()
+    return items
+
+
+def complete(aid, path=DB_PATH):
+    init(path)
+    with LOCK:
+        conn = connect(path)
+        cur = conn.cursor()
+        cur.execute(
+            "UPDATE actions SET done = 1 WHERE id = ?;",
+            (int(aid),)
+        )
+        conn.commit()
+        cur.close()
+        conn.close()
+
+
+def remember(label, features, conf=1.0, faithful=1.0, path=DB_PATH):
+    init(path)
+    with LOCK:
+        conn = connect(path)
+        cur = conn.cursor()
+        cur.execute(
+            """
+            INSERT INTO samples (ts, label, features, conf, faithful, used)
+            VALUES (?, ?, ?, ?, ?, 0);
+            """,
+            (
+                time.time(),
+                str(label),
+                json.dumps(list(features)),
+                float(conf),
+                float(faithful)
+            )
+        )
+        sid = cur.lastrowid
+        conn.commit()
+        cur.close()
+        conn.close()
+        return sid
+
+
+def samples(unused=True, limit=500, path=DB_PATH):
+    init(path)
+    conn = connect(path)
+    cur = conn.cursor()
+    if unused:
+        cur.execute(
+            """
+            SELECT id, ts, label, features, conf, faithful
+            FROM samples
+            WHERE used = 0
+            ORDER BY id ASC
+            LIMIT ?;
+            """,
+            (int(limit),)
+        )
+    else:
+        cur.execute(
+            """
+            SELECT id, ts, label, features, conf, faithful
+            FROM samples
+            ORDER BY id DESC
+            LIMIT ?;
+            """,
+            (int(limit),)
+        )
+    rows = []
+    for row in cur.fetchall():
+        try:
+            vec = json.loads(row["features"])
+        except Exception:
+            vec = []
+        rows.append({
+            "id": row["id"],
+            "ts": row["ts"],
+            "label": row["label"],
+            "features": vec,
+            "conf": row["conf"],
+            "faithful": row["faithful"]
+        })
+    cur.close()
+    conn.close()
+    return rows
+
+
+def mark(ids, path=DB_PATH):
+    if not ids:
+        return
+    init(path)
+    with LOCK:
+        conn = connect(path)
+        cur = conn.cursor()
+        marks = ",".join("?" for _ in ids)
+        cur.execute(
+            f"UPDATE samples SET used = 1 WHERE id IN ({marks});",
+            [int(i) for i in ids]
+        )
+        conn.commit()
+        cur.close()
+        conn.close()

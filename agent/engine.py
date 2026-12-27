@@ -3,9 +3,9 @@ import re
 import sys
 import time
 import json
-import yaml
 import requests
 
+from common.config import load as load_cfg
 from agent.prompt import (
     SYSTEM_PROMPT,
     react_prompt,
@@ -134,10 +134,12 @@ class Engine:
 
     def __init__(self, config_file=None):
         self.cfg_file = config_file or CONFIG_PATH
+        self.cfg = {}
         self.url = ""
         self.model = ""
         self.api_key = ""
         self.timeout = 60
+        self.temperature = 0.1
         self.tools = {
             "read_alert": read_alert,
             "read_flow": read_flow,
@@ -148,37 +150,23 @@ class Engine:
             "lookup_description": lookup_description,
             "lookup_mitigation": lookup_mitigation,
             "execute_unban": execute_unban,
-            "execute_extend": execute_extend,
-            "execute_command": execute_command
+            "execute_extend": execute_extend
         }
         self.load_config()
 
     def load_config(self):
-        if os.path.exists(ENV_PATH):
-            with open(ENV_PATH, 'r', encoding='utf-8') as f:
-                for line in f:
-                    text = line.strip()
-                    if text and "=" in text and not text.startswith("#"):
-                        key, val = text.split("=", 1)
-                        os.environ[key.strip()] = val.strip().strip('"').strip("'")
+        self.cfg = load_cfg(path=self.cfg_file, env=ENV_PATH)
+        llm = self.cfg.get("llm", {})
+        sec = self.cfg.get("security", {})
 
-        if os.path.exists(self.cfg_file):
-            try:
-                with open(self.cfg_file, 'r', encoding='utf-8') as f:
-                    data = yaml.safe_load(f) or {}
-                llm_cfg = data.get("llm", {})
-                self.url = llm_cfg.get("url") or data.get("url", "")
-                self.model = llm_cfg.get("model") or data.get("model", "")
-                self.api_key = llm_cfg.get("api_key") or data.get("api_key", "")
-            except Exception:
-                pass
+        self.url = llm.get("url") or ""
+        self.model = llm.get("model") or ""
+        self.api_key = llm.get("api_key") or ""
+        self.timeout = int(llm.get("timeout", 60))
+        self.temperature = float(llm.get("temperature", 0.1))
 
-        if not self.url:
-            self.url = os.environ.get("LLM_URL")
-        if not self.model:
-            self.model = os.environ.get("LLM_MODEL")
-        if not self.api_key:
-            self.api_key = os.environ.get("LLM_API_KEY")
+        if sec.get("allow_command", False):
+            self.tools["execute_command"] = execute_command
 
         if not self.api_key:
             raise RuntimeError("LLM_API_KEY is not configured in environment or configs/config.yaml")
@@ -209,7 +197,7 @@ class Engine:
         payload = {
             "model": self.model,
             "messages": msgs,
-            "temperature": 0.1
+            "temperature": self.temperature
         }
 
         resp = None

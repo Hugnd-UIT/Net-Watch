@@ -24,16 +24,25 @@ LOG_PATH = os.path.join(
     'alerts.log'
 )
 
+from common.config import load as load_cfg
 from common.storage import (
     alerts as db_alerts,
     audit as db_audit,
+    audited as db_audited,
+    metrics as db_metrics,
     DB_PATH
 )
 
+CFG = load_cfg()
+CLUSTER_CFG = CFG.get("clustering", {})
+SEC_CFG = CFG.get("security", {})
+CLUSTER_BUCKET = max(1, int(CLUSTER_CFG.get("size_bucket", 50)))
+CLUSTER_TTL = max(10, int(CLUSTER_CFG.get("ttl", 600)))
+
 _ENGINE = None
-AUDIT_CACHE = {}
+AUDIT_CACHE = TTLCache(maxsize=50_000, ttl=3600)
 AUDIT_KEYS = TTLCache(maxsize=50_000, ttl=3600)
-SIG_CACHE = {}
+SIG_CACHE = TTLCache(maxsize=10_000, ttl=CLUSTER_TTL)
 AUDIT_LOCK = threading.Lock()
 ALERTS_LOCK = threading.Lock()
 
@@ -59,16 +68,8 @@ def update_alerts(
     audit_res
 ):
     try:
-        existing = db_alerts(limit=1000, pending=False)
-        key = f"{src_ip}_{timestamp}"
-        for row in existing:
-            if (
-                str(row.get("src_ip")) == str(src_ip)
-                and str(row.get("timestamp")) == str(timestamp)
-                and row.get("audit")
-                and row["audit"].get("decision")
-            ):
-                return
+        if db_audited(src_ip, timestamp):
+            return
 
         if "corrected_attack" in audit_res and audit_res["corrected_attack"]:
             audit_res["corrected_attack"] = normalize(
@@ -97,7 +98,7 @@ def get_alerts(limit=1000):
             if entry.get("audit"):
                 with AUDIT_LOCK:
                     AUDIT_CACHE[key] = entry["audit"]
-                    AUDIT_KEYS.add(key)
+                    AUDIT_KEYS[key] = True
             else:
                 with AUDIT_LOCK:
                     if key in AUDIT_CACHE:
@@ -192,6 +193,8 @@ def get_metrics():
         1
     )
 
+    sys_stats = db_metrics()
+
     return {
         "total_alerts": len(alerts),
         "unique_blocked_ips": len(unique_ips),
@@ -202,14 +205,15 @@ def get_metrics():
         "top_ips": sorted_ips,
         "reasons": reasons,
         "timeline": timeline,
-        "protocols": protocols
+        "protocols": protocols,
+        "system": sys_stats
     }
 
 def sig_key(entry):
     proto = str(entry.get("protocol", "UNKNOWN")).upper()
     port = int(entry.get("dst_port", 0) or 0)
     sz = float(entry.get("avg_packet_size", 0.0) or 0.0)
-    bucket = round(sz / 20.0) * 20
+    bucket = int(sz // CLUSTER_BUCKET) * CLUSTER_BUCKET
     reason = str(entry.get("reason", "")).strip()
     return f"{proto}:{port}:SIZE{bucket}:{reason}"
 
@@ -218,7 +222,7 @@ def run_auditor():
         try:
             eng = get_engine()
             if eng:
-                records = get_alerts(limit=50)
+                records = db_alerts(limit=50, pending=True)
                 for entry in records:
                     ip = entry.get("src_ip")
                     ts = entry.get("timestamp")
@@ -227,14 +231,15 @@ def run_auditor():
                     with AUDIT_LOCK:
                         if key in AUDIT_KEYS or entry.get("audit"):
                             continue
-                        AUDIT_KEYS.add(key)
+                        AUDIT_KEYS[key] = True
 
                     try:
                         k = sig_key(entry)
-                        hit = SIG_CACHE.get(k)
+                        with AUDIT_LOCK:
+                            hit = SIG_CACHE.get(k)
                         now = time.time()
 
-                        if hit and (now - hit[1] < 600):
+                        if hit and (now - hit[1] < CLUSTER_TTL):
                             res = dict(hit[0])
                             res["reason"] = f"[Cluster Inferred] {res.get('reason', '')}"
                             with AUDIT_LOCK:
@@ -254,12 +259,11 @@ def run_auditor():
 
                         else:
                             res = eng.react(entry)
-                            SIG_CACHE[k] = (
-                                res,
-                                now
-                            )
-
                             with AUDIT_LOCK:
+                                SIG_CACHE[k] = (
+                                    res,
+                                    now
+                                )
                                 AUDIT_CACHE[key] = res
 
                             update_alerts(
@@ -275,6 +279,8 @@ def run_auditor():
                             )
 
                     except Exception as err:
+                        with AUDIT_LOCK:
+                            AUDIT_KEYS.pop(key, None)
                         print(
                             f"[!] Audit error {ip}: {err}"
                         )
@@ -1503,8 +1509,8 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
                 <span class="mp-value" style="color: var(--accent-orange-light);" id="val-pps">0.0 <span class="mp-unit">PPS</span></span>
             </div>
             <div class="metric-pill">
-                <span class="mp-label">Accuracy</span>
-                <span class="mp-value" style="color: #10b981;" id="val-accuracy">100.0%</span>
+                <span class="mp-label">Audit Precision</span>
+                <span class="mp-value" style="color: #10b981;" id="val-accuracy">--</span>
             </div>
         </div>
 
@@ -1526,14 +1532,14 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
             <div class="telemetry-card" style="border-top: 2px solid #38bdf8;">
                 <div class="tc-header">
                     <span class="badge-dot dot-cyan"></span>
-                    <span class="tc-label">True Negative</span>
+                    <span class="tc-label">Benign Flows</span>
                 </div>
                 <div class="tc-value" style="color: #38bdf8;" id="val-tn">0</div>
             </div>
             <div class="telemetry-card" style="border-top: 2px solid #a855f7;">
                 <div class="tc-header">
                     <span class="badge-dot dot-purple"></span>
-                    <span class="tc-label">False Negative</span>
+                    <span class="tc-label">XDP Drops</span>
                 </div>
                 <div class="tc-value" style="color: #a855f7;" id="val-fn">0</div>
             </div>
@@ -1651,6 +1657,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
 
     <script>
         let rawAlerts = [];
+        let sysStats = { benign_flows: 0, xdp_drop_pkts: 0, harms_blocked: 0 };
         let activeTimeFilter = 'all';
 
         let lineChart = null;
@@ -1756,11 +1763,11 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
                         </div>
                         <div class="tao-action-block">
                             <div class="tao-action-label">⚡ Action</div>
-                            <div class="tao-action-code">read_flow(${a.src_ip})</div>
+                            <div class="tao-action-code">read_flow(${escapeHtml(a.src_ip)})</div>
                         </div>
                         <div class="tao-obs-block">
                             <div class="tao-obs-label">👁️ Observation</div>
-                            <div class="tao-obs-text">${proto} :${port} │ ${pps} PPS │ Reason: ${a.reason || 'DDoS'}</div>
+                            <div class="tao-obs-text">${escapeHtml(proto)} :${escapeHtml(port)} │ ${escapeHtml(pps)} PPS │ Reason: ${escapeHtml(a.reason || 'DDoS')}</div>
                         </div>
                     </div>
                 `;
@@ -2034,6 +2041,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
             try {
                 const res = await fetch('/api/alerts?limit=1000').then(r => r.json());
                 rawAlerts = res.alerts || [];
+                sysStats = res.system || sysStats;
                 renderDashboard();
             } catch (err) {
                 console.error("Refresh error:", err);
@@ -2108,22 +2116,22 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
                 reasonsMap[cat] = (reasonsMap[cat] || 0) + 1;
             });
 
-            const tnCount = filtered.length === 0 ? 0 : Math.max(filtered.length * 5 + 320, 320);
-            const fnCount = 0;
+            const benignFlows = Math.round(Number(sysStats.benign_flows || 0));
+            const xdpDrops = Math.round(Number(sysStats.xdp_drop_pkts || 0));
             const auditedTotal = tpCount + fpCount;
-            const accuracyVal = auditedTotal > 0 
-                ? ((tpCount + tnCount) / (tpCount + fpCount + tnCount + fnCount) * 100).toFixed(1) 
-                : '100.0';
+            const precisionVal = auditedTotal > 0
+                ? ((tpCount / auditedTotal) * 100).toFixed(1) + '%'
+                : '--';
 
             document.getElementById('val-total').textContent = filtered.length;
             document.getElementById('val-ips').textContent = uniqueIps.size;
             document.getElementById('val-pps').innerHTML = `${(totalPps / Math.max(filtered.length, 1)).toFixed(1)} <span class="mp-unit">PPS</span>`;
-            document.getElementById('val-accuracy').textContent = `${accuracyVal}%`;
+            document.getElementById('val-accuracy').textContent = precisionVal;
 
             document.getElementById('val-tp').textContent = tpCount;
             document.getElementById('val-fp').textContent = fpCount;
-            document.getElementById('val-tn').textContent = tnCount;
-            document.getElementById('val-fn').textContent = fnCount;
+            document.getElementById('val-tn').textContent = benignFlows;
+            document.getElementById('val-fn').textContent = xdpDrops;
 
             document.getElementById('table-status').textContent = `${filtered.length} Alerts`;
 
@@ -2187,7 +2195,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
                 }
 
                 let aiBadge = '<span class="badge tag-queued"><span class="badge-dot dot-slate"></span>Thinking...</span>';
-                let labelDisplay = `<span style="color: #cbd5e1; font-weight: 500;">${cleanAttackLabel(rawReason)}</span>`;
+                let labelDisplay = `<span style="color: #cbd5e1; font-weight: 500;">${escapeHtml(cleanAttackLabel(rawReason))}</span>`;
                 let reasonClean = 'Analyzing...';
 
                 let isFp = false;
@@ -2205,10 +2213,10 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
                         aiBadge = '<span class="badge tag-true"><span class="badge-dot dot-green"></span>True Positive</span>';
                         const corrStr = cleanAttackLabel(corr || '');
                         const correctedName = (corrStr && !corrStr.toLowerCase().startsWith('none')) ? corrStr : cleanAttackLabel(rawReason);
-                        labelDisplay = `<span style="color: #fbbf24; font-weight: 700;">${correctedName}</span>`;
+                        labelDisplay = `<span style="color: #fbbf24; font-weight: 700;">${escapeHtml(correctedName)}</span>`;
                     } else {
                         aiBadge = '<span class="badge tag-true"><span class="badge-dot dot-green"></span>True Positive</span>';
-                        labelDisplay = `<span style="color: #cbd5e1; font-weight: 500;">${cleanAttackLabel(rawReason)}</span>`;
+                        labelDisplay = `<span style="color: #cbd5e1; font-weight: 500;">${escapeHtml(cleanAttackLabel(rawReason))}</span>`;
                     }
                 }
 
@@ -2216,17 +2224,17 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
 
                 return `
                     <tr class="${rowClass}">
-                        <td style="color: var(--text-muted); font-size: 13px; text-align: center;">${timeStr}</td>
-                        <td style="font-weight: 700; color: #fff; font-size: 14px; text-align: center;">${a.src_ip}</td>
-                        <td style="text-align: center;"><span class="badge badge-proto">${proto}</span> <span style="color: #94a3b8;">:${a.dst_port || 0}</span></td>
-                        <td style="color: var(--brand-primary); font-weight: 700; text-align: center;">${pps}</td>
+                        <td style="color: var(--text-muted); font-size: 13px; text-align: center;">${escapeHtml(timeStr)}</td>
+                        <td style="font-weight: 700; color: #fff; font-size: 14px; text-align: center;">${escapeHtml(a.src_ip)}</td>
+                        <td style="text-align: center;"><span class="badge badge-proto">${escapeHtml(proto)}</span> <span style="color: #94a3b8;">:${escapeHtml(a.dst_port || 0)}</span></td>
+                        <td style="color: var(--brand-primary); font-weight: 700; text-align: center;">${escapeHtml(pps)}</td>
                         <td style="text-align: center;">${labelDisplay}</td>
                         <td style="text-align: center;">${aiBadge}</td>
                         <td class="reason-cell" style="text-align: left;"
                             onclick="openTaoModal(${idx})"
                             title="Click to view full forensic analysis!">
                             <div class="reason-box">
-                                <span class="reason-text-truncate">${reasonClean}</span>
+                                <span class="reason-text-truncate">${escapeHtml(reasonClean)}</span>
                                 <svg class="reason-arrow-icon" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><path d="M9 18l6-6-6-6"/></svg>
                             </div>
                         </td>
@@ -2303,7 +2311,9 @@ class DashboardHandler(BaseHTTPRequestHandler):
     def _send_json(self, data, code=200):
         self.send_response(code)
         self.send_header("Content-Type", "application/json")
-        self.send_header("Access-Control-Allow-Origin", "*")
+        origin = SEC_CFG.get("cors_origin", "")
+        if origin:
+            self.send_header("Access-Control-Allow-Origin", origin)
         self.end_headers()
         self.wfile.write(json.dumps(data).encode('utf-8'))
 
@@ -2326,7 +2336,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
                 except Exception:
                     pass
             alerts = get_alerts(limit=limit)
-            self._send_json({"status": "ok", "alerts": alerts})
+            self._send_json({"status": "ok", "alerts": alerts, "system": db_metrics()})
         else:
             self.send_error(404, "Endpoint not found")
 
@@ -2336,10 +2346,12 @@ class DashboardHandler(BaseHTTPRequestHandler):
 class ThreadServer(ThreadingMixIn, HTTPServer):
     daemon_threads = True
 
-def run_server(port=8080):
+def run_server(port=None, host=None):
     start_auditor()
-    server = ThreadServer(('0.0.0.0', port), DashboardHandler)
-    print(f"[*] Dashboard running at: http://localhost:{port}")
+    bind = host or SEC_CFG.get("dashboard_host", "127.0.0.1")
+    listen = int(port or SEC_CFG.get("dashboard_port", 8080))
+    server = ThreadServer((bind, listen), DashboardHandler)
+    print(f"[*] Dashboard running at: http://{bind}:{listen}")
     try:
         server.serve_forever()
     except KeyboardInterrupt:
@@ -2347,7 +2359,7 @@ def run_server(port=8080):
         server.shutdown()
 
 if __name__ == '__main__':
-    port = 8080
+    port = None
     if len(sys.argv) > 1:
         try:
             port = int(sys.argv[1])

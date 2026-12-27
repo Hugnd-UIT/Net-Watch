@@ -20,7 +20,11 @@ import sys
 if ROOT_DIR not in sys.path:
     sys.path.insert(0, ROOT_DIR)
 
+from common.config import load
 from common.storage import (
+    bump,
+    complete,
+    pending,
     record,
     unbans,
     unbanned
@@ -33,11 +37,16 @@ except ImportError:
     BCC_AVAILABLE = False
 
 
-BAN_TTL = [
-    5 * 60,
-    60 * 60,
-    24 * 3600
-]
+CFG = load()
+BAN_TTL = list(
+    CFG.get("enforcement", {}).get(
+        "ban_ttl",
+        [5 * 60, 60 * 60, 24 * 3600]
+    )
+)
+POLL_SECS = float(
+    CFG.get("enforcement", {}).get("poll_interval", 2)
+)
 
 
 def ip2int(ip_str):
@@ -90,6 +99,12 @@ class Signature:
         self.rst_count = rst_count
         self.dur_ms = kwargs.get("flow_duration_ms", dur_ms)
         self.bytes_s = kwargs.get("flow_bytes_s", bytes_s)
+        self.ml_conf = kwargs.get("ml_conf", None)
+        self.ml_entropy = kwargs.get("ml_entropy", None)
+        self.top_preds = kwargs.get("top_preds", None)
+        self.iso_score = kwargs.get("iso_score", None)
+        self.z_scores = kwargs.get("z_scores", None)
+        self.band = kwargs.get("band", None)
 
     @property
     def signature(self):
@@ -568,17 +583,48 @@ class Enforcer:
             "ack_count": sig.ack_count,
             "rst_count": sig.rst_count,
             "flow_duration_ms": round(sig.dur_ms, 3),
-            "flow_bytes_s": round(sig.bytes_s, 2)
+            "flow_bytes_s": round(sig.bytes_s, 2),
+            "ml_conf": sig.ml_conf,
+            "ml_entropy": sig.ml_entropy,
+            "top_preds": sig.top_preds,
+            "iso_score": sig.iso_score,
+            "z_scores": sig.z_scores,
+            "band": sig.band
         }
 
         try:
             record(
                 alert_entry
             )
+            bump("attack_flows", 1.0)
         except Exception:
             pass
 
         return count, ttl_secs
+
+    def extend_ip(
+        self,
+        ip_str: str,
+        ttl_secs: int = 3600
+    ):
+        ttl = max(60, int(ttl_secs))
+        now = time.time()
+        with self.lock:
+            self.ban_registry[ip_str] = now + ttl
+            if self.blacklist_map is not None and not ip_str.startswith("127."):
+                try:
+                    key = self.blacklist_map.Key(
+                        ip2int(ip_str)
+                    )
+                    self.blacklist_map[key] = (
+                        self.blacklist_map.Leaf(ttl)
+                    )
+                except Exception:
+                    pass
+
+        print(
+            f"  [*] EXTENDED {ip_str} (+{ttl}s)"
+        )
 
     def unban_ip(
         self,
@@ -629,6 +675,17 @@ class Enforcer:
                 for ip in stale:
                     unbanned(ip)
 
+                for act in pending():
+                    kind = act.get("kind")
+                    ip = act.get("ip", "")
+                    data = act.get("payload") or {}
+                    if kind == "unban" and ip:
+                        self.unban_ip(ip)
+                        unbanned(ip)
+                    elif kind == "extend" and ip:
+                        self.extend_ip(ip, data.get("ttl", 3600))
+                    complete(act["id"])
+
                 with self.lock:
                     expired = [
                         ip
@@ -644,4 +701,4 @@ class Enforcer:
                     f"  [-] Memory Manager error: {exc}"
                 )
 
-            time.sleep(2)
+            time.sleep(POLL_SECS)
