@@ -307,7 +307,8 @@ class Engine:
         payload = {
             "model": self.model,
             "messages": msgs,
-            "temperature": self.temperature
+            "temperature": self.temperature,
+            "stream": False
         }
 
         resp = None

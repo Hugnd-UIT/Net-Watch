@@ -1,4 +1,5 @@
 import argparse
+import base64
 import hashlib
 import math
 import os
@@ -563,9 +564,22 @@ def extract_features(flow):
     return features
 
 
-def flow_id(src, dst, sport, dport, proto):
-    raw = f"{src}:{sport}-{dst}:{dport}/{proto}".encode("utf-8")
-    return hashlib.sha1(raw).hexdigest()[:12]
+def flow_id(src, dst, sport, dport, proto, seed=0):
+    """Canonical Corelight Community ID v1 (byte-identical to Suricata & Zeek)."""
+    try:
+        a = socket.inet_aton(str(src))
+        b = socket.inet_aton(str(dst))
+    except OSError:
+        raw = f"{src}:{sport}-{dst}:{dport}/{proto}".encode("utf-8")
+        return "1:" + base64.b64encode(hashlib.sha1(raw).digest()).decode("ascii")
+
+    p1, p2 = int(sport or 0) & 0xFFFF, int(dport or 0) & 0xFFFF
+    if (a, p1) > (b, p2):
+        a, b = b, a
+        p1, p2 = p2, p1
+
+    buf = struct.pack("!H4s4sBBHH", int(seed) & 0xFFFF, a, b, int(proto) & 0xFF, 0, p1, p2)
+    return "1:" + base64.b64encode(hashlib.sha1(buf).digest()).decode("ascii")
 
 
 def zscore(vec, stats, top=5):

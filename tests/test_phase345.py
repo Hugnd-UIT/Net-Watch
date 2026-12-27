@@ -73,8 +73,8 @@ def test_gatekeeper_shap_and_flow_id():
     res = gatekeeper.score(vec, xgb_model, iso_model, enc, stats=stats)
     assert len(res["shap"]) == 5
     fid1 = gatekeeper.flow_id("10.0.0.1", "10.0.0.2", 12345, 80, 6)
-    fid2 = gatekeeper.flow_id("10.0.0.1", "10.0.0.2", 12345, 80, 6)
-    assert len(fid1) == 12 and fid1 == fid2
+    fid2 = gatekeeper.flow_id("10.0.0.2", "10.0.0.1", 80, 12345, 6)
+    assert fid1.startswith("1:") and fid1 == fid2
 
 
 def test_distill_incremental_and_rollback(tmp_path):
@@ -175,7 +175,7 @@ def test_policy_validator_and_xdp_c(tmp_path, monkeypatch):
 
     # Static check on prevent/xdp.c
     src = open(os.path.join(ROOT, "prevent", "xdp.c"), "r", encoding="utf-8").read()
-    for token in ("ETH_P_8021Q_H", "stats_map", "rule_map", "BPF_PERCPU_ARRAY", "#pragma unroll"):
+    for token in ("ETH_P_8021Q_H", "stats_map", "rule_map", "rate_map", "bpf_ktime_get_ns", "BPF_PERCPU_ARRAY", "#pragma unroll"):
         assert token in src
 
 
@@ -236,3 +236,42 @@ def test_eval_stats_helpers():
     yp = np.array([0, 0, 1, 1, 2, 2])
     m = bench._metrics(yt, yp, benign_id=0)
     assert m["acc"] == 1.0 and m["macro_f1"] == 1.0 and m["mcc"] == 1.0 and m["fpr"] == 0.0
+
+
+def test_leakage_free_parser_split_and_trainer_weights(tmp_path):
+    import pandas as pd
+    from src import parser, trainer
+
+    # Create imbalanced synthetic dataset (100 Benign, 100 SYN, 10 Web_Attack)
+    rows = []
+    for lbl, n in (("Benign", 100), ("SYN", 100), ("Web_Attack", 10)):
+        for i in range(n):
+            r = {c: float(i + 1) for c in parser.FEATURES}
+            r["Label"] = lbl
+            rows.append(r)
+
+    raw_csv = str(tmp_path / "dataset.csv")
+    pd.DataFrame(rows).to_csv(raw_csv, index=False)
+
+    out_dir = str(tmp_path / "div")
+    le_p = str(tmp_path / "labels.pkl")
+    st_p = str(tmp_path / "stats.pkl")
+
+    tr_p, va_p, te_p = parser.split(raw_csv, out_dir=out_dir, le_path=le_p)
+    tr = pd.read_csv(tr_p)
+    va = pd.read_csv(va_p)
+    te = pd.read_csv(te_p)
+
+    # All 3 classes including minority Web_Attack must appear in train, val, and test
+    assert set(tr["Label"]) == {0, 1, 2}
+    assert set(va["Label"]) == {0, 1, 2}
+    assert set(te["Label"]) == {0, 1, 2}
+    assert len(tr) + len(va) + len(te) == 210
+
+    # Train-only stats computation works without reading val/test
+    st = parser.compute(tr_p, out_path=st_p)
+    assert len(st) == 26 and st["Flow Duration"]["std"] > 0
+
+    # Sample weights upweight minority class without exceeding cap
+    w = trainer.weights(tr["Label"].to_numpy(dtype=np.int32), num_class=3)
+    assert w.max() > w.min() and w.max() <= 10.0

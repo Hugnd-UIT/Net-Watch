@@ -191,7 +191,8 @@ def _llm_call(url, key, model, system, user, timeout=45):
             {"role": "user", "content": user}
         ],
         "temperature": 0.0,
-        "max_tokens": 1500
+        "max_tokens": 1500,
+        "stream": False
     }
     last_err = None
     for attempt in range(4):
@@ -410,7 +411,7 @@ def exp2_stress(data, n_cases=300, seed=42):
     ]
 
 
-def exp2_live_llm(data, models, n_cases=100, workers=6):
+def exp2_live_llm(data, models, n_cases=100, workers=8):
     cfg = load()["llm"]
     url = cfg.get("url", "")
     key = cfg.get("api_key", "")

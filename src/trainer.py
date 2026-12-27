@@ -1,16 +1,14 @@
-import os
 import gc
+import os
+import sys
 import time
 import joblib
-
 import numpy as np
 import pandas as pd
 import pyarrow.parquet as pq
 import xgboost as xgb
-
 from sklearn.ensemble import IsolationForest
-from sklearn.metrics import classification_report
-
+from sklearn.metrics import accuracy_score, classification_report, f1_score, matthews_corrcoef
 
 ROOT = os.path.abspath(
     os.path.join(
@@ -19,22 +17,26 @@ ROOT = os.path.abspath(
     )
 )
 
+if ROOT not in sys.path:
+    sys.path.insert(0, ROOT)
+
+from detect.gatekeeper import FEATURES
+from src.distill import ANCHOR_PATH, save_anchor
+
 DATA_DIR = os.path.join(ROOT, 'data', 'divided')
 MODELS_DIR = os.path.join(ROOT, 'models')
-
 os.makedirs(MODELS_DIR, exist_ok=True)
 
-TRAIN_PATH = (
-    os.path.join(DATA_DIR, 'train.parquet')
-    if os.path.exists(os.path.join(DATA_DIR, 'train.parquet'))
-    else os.path.join(DATA_DIR, 'train.csv')
-)
 
-TEST_PATH = (
-    os.path.join(DATA_DIR, 'test.parquet')
-    if os.path.exists(os.path.join(DATA_DIR, 'test.parquet'))
-    else os.path.join(DATA_DIR, 'test.csv')
-)
+def _pick(name):
+    pq_p = os.path.join(DATA_DIR, f'{name}.parquet')
+    csv_p = os.path.join(DATA_DIR, f'{name}.csv')
+    return pq_p if os.path.exists(pq_p) else csv_p
+
+
+TRAIN_PATH = _pick('train')
+VAL_PATH = _pick('val')
+TEST_PATH = _pick('test')
 
 try:
     import torch
@@ -43,101 +45,100 @@ except Exception:
     DEVICE = 'cpu'
 
 
-def stream_data(path, chunksize=5000000):
+def stream(path, chunksize=2000000):
     if path.endswith('.parquet'):
         pf = pq.ParquetFile(path)
         for batch in pf.iter_batches(batch_size=chunksize):
             yield batch.to_pandas()
     else:
         sample = pd.read_csv(path, nrows=1)
-        dtypes = {
-            col: np.float32
-            for col in sample.columns
-            if col != 'Label'
-        }
+        dtypes = {col: np.float32 for col in sample.columns if col != 'Label'}
         dtypes['Label'] = np.int16
-        chunks = pd.read_csv(
-            path,
-            chunksize=chunksize,
-            dtype=dtypes,
-            low_memory=False
-        )
-        for chunk in chunks:
+        for chunk in pd.read_csv(path, chunksize=chunksize, dtype=dtypes, low_memory=False):
             yield chunk
 
 
-def load_balanced(cap=200000):
-    print("\n" + "=" * 60)
-    print(f"[*] Loading dataset...")
-    print("=" * 60)
+def weights(y, num_class):
+    """Clipped inverse-frequency sample weights (train split ONLY)."""
+    counts = np.bincount(y, minlength=int(num_class)).astype(np.float64)
+    nz = counts[counts > 0]
+    med = float(np.median(nz)) if len(nz) else 1.0
+    cls_w = np.ones(int(num_class), dtype=np.float32)
+    for c in range(int(num_class)):
+        if counts[c] > 0:
+            cls_w[c] = float(np.clip(med / counts[c], 0.5, 10.0))
+    return cls_w[y]
 
+
+def load_train(path=TRAIN_PATH, cap=200000, seed=42):
+    """Under-sample majority classes on TRAIN ONLY (never balance val/test)."""
     t = time.time()
-    df_labels = pd.read_parquet(TRAIN_PATH, columns=['Label'])
-    total_rows = len(df_labels)
-    selected_mask = np.zeros(total_rows, dtype=bool)
+    rng = np.random.RandomState(seed)
 
-    for label in sorted(df_labels['Label'].unique()):
-        idx = np.where(df_labels['Label'].values == label)[0]
-        if len(idx) > cap:
-            chosen = np.random.choice(idx, size=cap, replace=False)
-        else:
-            chosen = idx
-        selected_mask[chosen] = True
-        print(f"[*] Class {label:2d}: {len(chosen):>7,} flows")
+    if path.endswith('.parquet'):
+        df_labels = pd.read_parquet(path, columns=['Label'])
+        mask = np.zeros(len(df_labels), dtype=bool)
+        for lbl in sorted(df_labels['Label'].unique()):
+            idx = np.where(df_labels['Label'].values == lbl)[0]
+            chosen = rng.choice(idx, size=cap, replace=False) if len(idx) > cap else idx
+            mask[chosen] = True
+            print(f"[*] Train class {lbl:2d}: {len(chosen):>7,} flows")
+        del df_labels
+        gc.collect()
 
-    del df_labels
-    gc.collect()
+        parts, off = [], 0
+        pf = pq.ParquetFile(path)
+        for batch in pf.iter_batches(batch_size=2000000):
+            n = len(batch)
+            bm = mask[off:off + n]
+            if np.any(bm):
+                parts.append(batch.take(np.where(bm)[0]).to_pandas())
+            off += n
+        df = pd.concat(parts, ignore_index=True)
+    else:
+        df = pd.concat(list(stream(path)), ignore_index=True)
+        parts = []
+        for _, grp in df.groupby('Label'):
+            parts.append(grp.sample(n=cap, random_state=seed) if len(grp) > cap else grp)
+        df = pd.concat(parts, ignore_index=True)
 
-    sampled_chunks = []
-    current_offset = 0
-
-    pf = pq.ParquetFile(TRAIN_PATH)
-    for batch in pf.iter_batches(batch_size=2000000):
-        batch_len = len(batch)
-        batch_mask = selected_mask[current_offset:current_offset + batch_len]
-
-        if np.any(batch_mask):
-            local_indices = np.where(batch_mask)[0]
-            batch_df = batch.take(local_indices).to_pandas()
-            sampled_chunks.append(batch_df)
-            del batch_df
-
-        current_offset += batch_len
-
-    del selected_mask
-    gc.collect()
-
-    df = pd.concat(sampled_chunks, ignore_index=True)
-    del sampled_chunks
-    gc.collect()
-
-    df = df.sample(frac=1.0, random_state=42).reset_index(drop=True)
-
-    y = df.pop('Label').values
-    X = df
-
-    print(f"[+] Dataset: {len(X):,} flows | {len(np.unique(y))} classes")
-    print(f"[+] Loaded in {time.time() - t:.2f}s")
-
-    return X, y
+    df = df.sample(frac=1.0, random_state=seed).reset_index(drop=True)
+    y = df.pop('Label').to_numpy(dtype=np.int32)
+    x = df[FEATURES].to_numpy(dtype=np.float32)
+    print(f"[+] Train loaded: {len(x):,} flows | {len(np.unique(y))} classes in {time.time() - t:.2f}s")
+    return x, y
 
 
-def train_xgboost(num_class):
-    print("\n" + "=" * 60)
-    print("[*] Training: XGBoost")
-    print(f"[*] Device: {DEVICE.upper()}")
-    print("=" * 60)
+def load_split(path, cap=None, seed=42):
+    if not path or not os.path.exists(path):
+        return None, None
+    parts = list(stream(path))
+    if not parts:
+        return None, None
+    df = pd.concat(parts, ignore_index=True)
+    if cap and len(df) > cap:
+        df = df.sample(n=cap, random_state=seed)
+    y = df.pop('Label').to_numpy(dtype=np.int32)
+    x = df[FEATURES].to_numpy(dtype=np.float32)
+    return x, y
 
+
+def train_xgb(num_class):
+    print(f"\n[*] Training XGBoost (device={DEVICE.upper()}, leakage-free early stopping)")
     t = time.time()
-    X_train, y_train = load_balanced(cap=200000)
+    x_tr, y_tr = load_train(TRAIN_PATH, cap=200000)
+    save_anchor(x_tr, y_tr, path=ANCHOR_PATH, per_class=350, seed=42)
 
-    dtrain = xgb.DMatrix(
-        X_train,
-        label=y_train
-    )
+    w_tr = weights(y_tr, num_class)
+    dtrain = xgb.DMatrix(x_tr, label=y_tr, weight=w_tr, feature_names=FEATURES)
 
-    del X_train, y_train
-    gc.collect()
+    x_va, y_va = load_split(VAL_PATH, cap=300000)
+    evals = [(dtrain, 'train')]
+    early = None
+    if x_va is not None and len(y_va) > 0:
+        dval = xgb.DMatrix(x_va, label=y_va, feature_names=FEATURES)
+        evals.append((dval, 'val'))
+        early = 25
 
     params = {
         'objective': 'multi:softprob',
@@ -152,75 +153,30 @@ def train_xgboost(num_class):
         'seed': 42
     }
 
-    print("[*] Fitting XGBoost booster...")
     booster = xgb.train(
         params,
         dtrain,
-        num_boost_round=400
+        num_boost_round=500,
+        evals=evals,
+        early_stopping_rounds=early,
+        verbose_eval=50
     )
 
-    del dtrain
-    gc.collect()
-
-    model_path = os.path.join(
-        MODELS_DIR,
-        'XGBoost.pkl'
-    )
-
-    joblib.dump(
-        booster,
-        model_path
-    )
-
-    print(f"[+] Saved model: {model_path}")
-    print(f"[+] Completed in {time.time() - t:.2f}s")
-
+    out = os.path.join(MODELS_DIR, 'XGBoost.pkl')
+    joblib.dump(booster, out)
+    print(f"[+] Saved XGBoost ({booster.best_iteration + 1 if early else 500} rounds): {out} in {time.time() - t:.2f}s")
     return booster
 
 
-def train_iso():
-    print("\n" + "=" * 60)
-    print("[*] Training: Isolation Forest")
-    print("=" * 60)
-
+def train_iso(enc):
+    print("\n[*] Training IsolationForest (Benign train flows only, pure numpy)")
     t = time.time()
-    df_labels = pd.read_parquet(TRAIN_PATH, columns=['Label'])
-    benign_idx = np.where(df_labels['Label'].values == 0)[0]
-
-    if len(benign_idx) > 100000:
-        chosen = np.random.choice(benign_idx, size=100000, replace=False)
-    else:
-        chosen = benign_idx
-
-    selected_mask = np.zeros(len(df_labels), dtype=bool)
-    selected_mask[chosen] = True
-    del df_labels
-    gc.collect()
-
-    benign_chunks = []
-    current_offset = 0
-    pf = pq.ParquetFile(TRAIN_PATH)
-    cols = [c.name for c in pf.schema if c.name != 'Label']
-
-    for batch in pf.iter_batches(batch_size=2000000, columns=cols):
-        batch_len = len(batch)
-        batch_mask = selected_mask[current_offset:current_offset + batch_len]
-
-        if np.any(batch_mask):
-            local_indices = np.where(batch_mask)[0]
-            benign_chunks.append(batch.take(local_indices).to_pandas())
-
-        current_offset += batch_len
-
-    del selected_mask
-    gc.collect()
-
-    X_benign = pd.concat(benign_chunks, ignore_index=True)
-    del benign_chunks
-    gc.collect()
-
-    print(f"[+] Total Benign flows: {len(X_benign):,}")
-    print("[*] Fitting Isolation Forest...")
+    benign_id = int(enc.transform(['Benign'])[0]) if 'Benign' in enc.classes_ else 0
+    x_tr, y_tr = load_train(TRAIN_PATH, cap=200000)
+    x_ben = x_tr[y_tr == benign_id]
+    if len(x_ben) > 100000:
+        idx = np.random.RandomState(42).choice(len(x_ben), size=100000, replace=False)
+        x_ben = x_ben[idx]
 
     model = IsolationForest(
         n_estimators=200,
@@ -228,99 +184,66 @@ def train_iso():
         random_state=42,
         n_jobs=-1
     )
+    model.fit(x_ben)
+    model.offset_ = float(np.percentile(model.score_samples(x_ben), 10))
 
-    model.fit(X_benign)
-
-    scores_benign = model.score_samples(X_benign)
-    model.offset_ = float(np.percentile(scores_benign, 10))
-
-    del X_benign, scores_benign
-    gc.collect()
-
-    model_path = os.path.join(
-        MODELS_DIR,
-        'IsolationForest.pkl'
-    )
-
-    joblib.dump(
-        model,
-        model_path
-    )
-
-    print(f"[+] Saved model: {model_path}")
-    print(f"[+] Completed in {time.time() - t:.2f}s")
-
+    out = os.path.join(MODELS_DIR, 'IsolationForest.pkl')
+    joblib.dump(model, out)
+    print(f"[+] Saved IsolationForest ({len(x_ben):,} benign flows, offset={model.offset_:.4f}): {out} in {time.time() - t:.2f}s")
     return model
 
 
-def evaluate(model, name='XGBoost'):
-    print("\n" + "=" * 60)
-    print(f"[*] Evaluating: {name}")
-    print("=" * 60)
-
+def evaluate(model, enc, name='XGBoost'):
+    print(f"\n[*] Evaluating {name} on held-out test set: {TEST_PATH}")
     t = time.time()
-    preds = []
-    y_true = []
+    benign_id = int(enc.transform(['Benign'])[0]) if 'Benign' in enc.classes_ else 0
+    preds, y_true = [], []
 
-    for chunk in stream_data(TEST_PATH, chunksize=2000000):
-        y_chunk = chunk.pop('Label').values
-        X_chunk = chunk
-
+    for chunk in stream(TEST_PATH, chunksize=2000000):
+        yc = chunk.pop('Label').to_numpy(dtype=np.int32)
+        xc = chunk[FEATURES].to_numpy(dtype=np.float32)
         if name == 'XGBoost':
-            dtest = xgb.DMatrix(X_chunk)
-            pred_probs = model.predict(dtest)
-            pred_chunk = np.argmax(pred_probs, axis=1)
-            preds.extend(pred_chunk)
-            y_true.extend(y_chunk)
-            del dtest, pred_probs
+            probs = model.predict(xgb.DMatrix(xc, feature_names=FEATURES))
+            preds.append(np.argmax(probs, axis=1))
+            y_true.append(yc)
         else:
-            pred_chunk = model.predict(X_chunk)
-            preds.extend(pred_chunk)
-            y_true.extend(np.where(y_chunk == 0, 1, -1))
+            preds.append((model.predict(xc) == -1).astype(np.int32))
+            y_true.append((yc != benign_id).astype(np.int32))
 
-        del X_chunk, y_chunk, chunk, pred_chunk
-        gc.collect()
+    yt = np.concatenate(y_true)
+    yp = np.concatenate(preds)
 
-    print(f"[+] Total evaluated: {len(y_true):,} test flows")
     if name == 'XGBoost':
-        print(classification_report(y_true, preds, zero_division=0))
+        present = sorted(np.unique(yt).tolist())
+        yt_b = (yt != benign_id).astype(int)
+        yp_b = (yp != benign_id).astype(int)
+        fp = int(np.sum((yt_b == 0) & (yp_b == 1)))
+        tn = int(np.sum((yt_b == 0) & (yp_b == 0)))
+        print(classification_report(yt, yp, labels=present, target_names=[str(enc.classes_[i]) for i in present], zero_division=0))
+        print(
+            f"[+] Summary: Acc={accuracy_score(yt, yp):.4f} | "
+            f"Macro-F1={f1_score(yt, yp, labels=present, average='macro', zero_division=0):.4f} | "
+            f"Bin-F1={f1_score(yt_b, yp_b, zero_division=0):.4f} | "
+            f"MCC={matthews_corrcoef(yt_b, yp_b):.4f} | "
+            f"FPR={fp / max(fp + tn, 1):.4f} ({time.time() - t:.2f}s)"
+        )
     else:
-        print(classification_report(y_true, preds, target_names=['Anomaly', 'Normal'], zero_division=0))
-
-    print(f"[+] Completed in {time.time() - t:.2f}s")
-
-    del preds, y_true
-    gc.collect()
+        print(classification_report(yt, yp, target_names=['Benign', 'Anomaly'], zero_division=0))
+        print(f"[+] MCC={matthews_corrcoef(yt, yp):.4f} ({time.time() - t:.2f}s)")
 
 
 def main():
-    total_start = time.time()
+    t0 = time.time()
+    enc = joblib.load(os.path.join(MODELS_DIR, 'labels.pkl'))
+    num_class = len(enc.classes_)
+    print(f"[*] Train: {TRAIN_PATH} | Val: {VAL_PATH} | Test: {TEST_PATH} | Classes: {num_class}")
 
-    labels_path = os.path.join(
-        MODELS_DIR,
-        'labels.pkl'
-    )
+    xgb_model = train_xgb(num_class)
+    evaluate(xgb_model, enc, name='XGBoost')
 
-    if os.path.exists(labels_path):
-        le = joblib.load(labels_path)
-        num_class = len(le.classes_)
-    else:
-        num_class = 24
-
-    print(f"[*] Train Path: {TRAIN_PATH}")
-    print(f"[*] Test Path:  {TEST_PATH}")
-    print(f"[*] Number of Classes: {num_class}")
-
-    xgb_model = train_xgboost(num_class)
-    evaluate(xgb_model, name='XGBoost')
-
-    iso_model = train_iso()
-    evaluate(iso_model, name='Isolation Forest')
-
-    print("\n" + "=" * 60)
-    print("[+] FINISH!")
-    print(f"[+] Total time: {time.time() - total_start:.2f}s")
-    print("=" * 60)
+    iso_model = train_iso(enc)
+    evaluate(iso_model, enc, name='IsolationForest')
+    print(f"[+] FINISH in {time.time() - t0:.2f}s")
 
 
 if __name__ == "__main__":

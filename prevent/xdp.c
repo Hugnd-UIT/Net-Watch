@@ -38,8 +38,15 @@ struct xdp_stats {
     __u64 rule_drops;
 };
 
+struct ip_rate {
+    __u64 window_ns;
+    __u64 pkts;
+};
+
 BPF_LPM_TRIE(whitelist_map, struct lpm_key_v4, u8, 2000);
 BPF_TABLE("lru_hash", u32, u64, blacklist_map, 500000);
+BPF_TABLE("lru_hash", u32, struct ip_rate, rate_map, 65536);
+BPF_ARRAY(cfg_map, u64, 1);
 BPF_ARRAY(rule_map, struct xdp_rule, MAX_RULES);
 BPF_PERCPU_ARRAY(stats_map, struct xdp_stats, 1);
 
@@ -120,6 +127,27 @@ int xdp(struct xdp_md *ctx) {
     if (blacklist_map.lookup(&src_ip) != NULL) {
         count_drop(pkt_len, 0);
         return XDP_DROP;
+    }
+
+    // Optional per-IP emergency rate guard (eliminates 1s NFStream warm-up blind spot)
+    u32 cfg_idx = 0;
+    u64 *pps_cap = cfg_map.lookup(&cfg_idx);
+    if (pps_cap && *pps_cap > 0) {
+        u64 now_ns = bpf_ktime_get_ns();
+        struct ip_rate *rt = rate_map.lookup(&src_ip);
+        if (!rt) {
+            struct ip_rate init = { .window_ns = now_ns, .pkts = 1 };
+            rate_map.update(&src_ip, &init);
+        } else if (now_ns - rt->window_ns > 1000000000ULL) {
+            rt->window_ns = now_ns;
+            rt->pkts = 1;
+        } else {
+            __sync_fetch_and_add(&rt->pkts, 1);
+            if (rt->pkts > *pps_cap) {
+                count_drop(pkt_len, 0);
+                return XDP_DROP;
+            }
+        }
     }
 
     __u8 proto = ip->protocol;
