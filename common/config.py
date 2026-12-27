@@ -1,25 +1,17 @@
-import os
 import copy
+import os
 import yaml
 
 
-ROOT_DIR = os.path.abspath(
+ROOT = os.path.abspath(
     os.path.join(
         os.path.dirname(__file__),
         '..'
     )
 )
 
-CFG_PATH = os.path.join(
-    ROOT_DIR,
-    'configs',
-    'config.yaml'
-)
-
-ENV_PATH = os.path.join(
-    ROOT_DIR,
-    '.env'
-)
+CFG_PATH = os.path.join(ROOT, 'configs', 'config.yaml')
+ENV_PATH = os.path.join(ROOT, '.env')
 
 DEFAULTS = {
     'llm': {
@@ -54,6 +46,7 @@ DEFAULTS = {
         'min_samples': 50,
         'anchor_per_class': 200,
         'boost_rounds': 15,
+        'pseudo_weight': 0.7,
         'min_delta_f1': -0.005
     },
     'security': {
@@ -95,25 +88,13 @@ def load(path=None, env=ENV_PATH):
     target = path or CFG_PATH
     raw = {}
     if target and os.path.exists(target):
-        try:
-            with open(target, 'r', encoding='utf-8') as stream:
-                raw = yaml.safe_load(stream) or {}
-        except Exception:
-            raw = {}
+        with open(target, 'r', encoding='utf-8') as stream:
+            raw = yaml.safe_load(stream) or {}
 
     cfg = merge(DEFAULTS, raw)
-
-    # Support flat legacy keys in yaml
     llm = cfg['llm']
-    if not llm.get('url') and raw.get('url'):
-        llm['url'] = raw['url']
-    if not llm.get('model') and raw.get('model'):
-        llm['model'] = raw['model']
-    if not llm.get('api_key') and raw.get('api_key'):
-        llm['api_key'] = raw['api_key']
 
-    # Env overrides (LLM_URL or LLM_API_BASE alias)
-    env_url = os.environ.get('LLM_URL') or os.environ.get('LLM_API_BASE')
+    env_url = os.environ.get('LLM_URL')
     env_model = os.environ.get('LLM_MODEL')
     env_key = os.environ.get('LLM_API_KEY')
     env_iface = os.environ.get('NETWORK_INTERFACE')

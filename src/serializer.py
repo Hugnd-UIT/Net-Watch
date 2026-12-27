@@ -6,24 +6,14 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 
 
-BASE_DIR = (
-    '/content/drive/MyDrive/ML-DDoS'
-    if os.path.exists('/content/drive/MyDrive/ML-DDoS')
-    else os.path.abspath(
-        os.path.join(
-            os.path.dirname(__file__),
-            '..'
-        )
-        if '__file__' in globals()
-        else '.'
+ROOT = os.path.abspath(
+    os.path.join(
+        os.path.dirname(__file__),
+        '..'
     )
 )
 
-DATA_DIR = os.path.join(
-    BASE_DIR,
-    'data',
-    'divided'
-)
+DATA_DIR = os.path.join(ROOT, 'data', 'divided')
 
 
 def serialize(csv_path, parquet_path, chunksize=1000000):

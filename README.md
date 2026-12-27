@@ -34,11 +34,11 @@ An end-to-end network intrusion defense architecture coupling in-driver eBPF/XDP
 ┌── ML-DDoS ─────────────────────────────────────────────────────────────────────────────┐
 │  Autonomous In-Kernel Defense & Cognitive LLM Forensics Engine                         │
 ├────────────────────────────────────────────────────────────────────────────────────────┤
-│  Data Plane       : eBPF/XDP Hook               │ In-driver early drop (< 1 μs)        │
-│  Flow Telemetry   : NFStream Bidirectional      │ 21 statistical flow metrics          │
-│  Inference Engine : Dual ML (Supervised + Novel)│ XGBoost (17 classes) + IsoForest     │
-│  Control Plane    : BPF Map Lifecycle Manager   │ Synchronous ban (5m → 1h → 24h)      │
-│  Forensics Plane  : ReAct Agent + RFC RAG       │ Signature clustering + auto-unban    │
+│  Data Plane       : eBPF/XDP Hook               │ VLAN + IP/Multi-Tuple Drop (< 1 μs)  │
+│  Flow Telemetry   : NFStream Bidirectional      │ 26 statistical flow metrics          │
+│  Inference Engine : Dual ML + TreeSHAP + Z-Score│ XGBoost (18 classes) + IsoForest     │
+│  Control Plane    : BPF Map + SQLite IPC Queue  │ Progressive ban + <1ms XDP rules     │
+│  Forensics Plane  : SafeGuard ReAct + BM25 RAG  │ Confidence/Invariant Gate + Distill  │
 └────────────────────────────────────────────────────────────────────────────────────────┘
 ```
 
@@ -60,10 +60,10 @@ Under saturation, the host crashes or drops legitimate traffic before detection 
 
 **ML-DDoS** decouples packet mitigation from compute-intensive traffic classification and forensic reasoning across four specialized planes:
 
-* **Data Plane (Kernel Space):** Ingress packets encounter an **eBPF/XDP** hook directly in the network driver before `sk_buff` allocation. Known hostile IP addresses are dropped via in-kernel hash map lookups in sub-microsecond latency.
-* **Detection Plane (User Space):** Allowed packets pass to the network stack where **NFStream** constructs bidirectional statistical micro-flows. Evaluates 21 flow metrics through dual complementary models: **XGBoost** for supervised classification across 17 known DDoS vectors, and **Isolation Forest** for unsupervised anomaly detection.
-* **Control Plane (System Space):** An **Enforcer** pipeline synchronizes detected threats into the kernel's BPF blacklist map with progressive penalty escalation (`5m` → `1h` → `24h`) and persists thread-safe records into an indexed **SQLite WAL** database.
-* **Forensics Plane (Cognitive Space):** An autonomous **ReAct LLM Agent** consumes alert streams asynchronously. Leveraging dynamic signature clustering to prevent API exhaustion, the agent interrogates raw flow telemetry, runs subnet correlation scans, queries RFC specifications, and reverses false-positive blocks in real time.
+* **Data Plane (Kernel Space):** Ingress packets encounter an **eBPF/XDP** hook ([`prevent/xdp.c`](prevent/xdp.c)) directly in the network driver with VLAN `802.1Q` parsing, per-CPU telemetry (`stats_map`), LPM whitelist, LRU IP blacklist, and a pre-compiled 32-slot **parameterized multi-tuple `rule_map`** for sub-millisecond hot-loaded rules without C recompilation.
+* **Detection Plane (User Space):** Allowed packets pass to **NFStream** (or offline [`detect/replay.py`](detect/replay.py) with in-RAM `MockXDP`) which aggregates 5-tuple flows into **26 statistical features**. Dual ML runs **XGBoost** (18 classes: `Benign` + 17 attacks, exporting confidence, entropy, top-3 predictions, and exact **TreeSHAP** attributions) + **Isolation Forest** (Zero-Day drift) + **DrLLM Z-Score** deviations from [`models/stats.pkl`](models/stats.pkl).
+* **Control Plane (System Space):** [`prevent/enforcer.py`](prevent/enforcer.py) synchronizes progressive IP bans (`5m` → `1h` → `24h`), validates dynamic XDP rules via [`prevent/policy.py`](prevent/policy.py) (<1 ms), drains cross-process SQLite IPC actions (`unban`, `extend`, `add_rule`, `del_rule`), and syncs real kernel drop counters to SQLite WAL.
+* **Forensics & Continual Distillation Plane (Cognitive Space):** [`agent/engine.py`](agent/engine.py) runs an evidence-grounded ReAct audit with anti-injection delimiters, strict JSON + self-correction, and **18-class BM25 RAG** ([`tools/rag.py`](tools/rag.py)). Every override passes a deterministic **Safety Gate** ([`agent/guardrails.py`](agent/guardrails.py)) enforcing confidence-band locks, L4/flood invariants, and quote faithfulness (`Harm ≈ 0%`), while behavioral coarse clustering + a token bucket ([`ui/dashboard.py`](ui/dashboard.py)) prevent token-exhaustion DoS. Verified low-harm verdicts feed **Harm-Guarded Continual Distillation** ([`src/distill.py`](src/distill.py)) with stratified anchor replay and shadow-validation auto-rollback.
 
 ---
 
@@ -133,14 +133,14 @@ Mitigation is performed at the earliest possible interception point in the Linux
 
 Rather than relying on brittle static threshold rules, [`detect/gatekeeper.py`](detect/gatekeeper.py) evaluates flows using two complementary statistical learning models:
 
-* **Supervised Classification (XGBoost):** Evaluates 21 flow metrics (packet size distributions, inter-arrival time variance, TCP flag ratios, bidirectional throughput) against 17 distinct DDoS attack vectors.
-* **Unsupervised Anomaly Detection (Isolation Forest):** Identifies novel volumetric and structural distribution shifts without requiring a pre-existing label, isolating zero-day attack patterns.
+* **Supervised Classification (XGBoost):** Evaluates 26 flow metrics (packet size distributions, inter-arrival time variance, TCP flag ratios, bidirectional throughput, destination port) against 18 classes (`Benign` + 17 DDoS vectors), outputting class probabilities, Shannon entropy, and exact TreeSHAP attributions.
+* **Unsupervised Anomaly Detection (Isolation Forest):** Identifies novel volumetric and structural distribution shifts without requiring a pre-existing label, isolating zero-day attack patterns alongside DrLLM baseline Z-scores.
 
 ```text
-Flow Metrics (21) ──► ┌────────────────────────┐ ──► Known Vector Attribution (17 classes)
+Flow Metrics (26) ──► ┌────────────────────────┐ ──► 18 Classes + Conf/Entropy + TreeSHAP
                       │  XGBoost Classifier     │
                       └────────────────────────┘
-                  ──► ┌────────────────────────┐ ──► Outlier / Zero-Day Anomaly Detection
+                  ──► ┌────────────────────────┐ ──► Outlier / Zero-Day + DrLLM Z-Scores
                       │  Isolation Forest       │
                       └────────────────────────┘
 ```
@@ -195,59 +195,69 @@ The dual-ML classification engine is trained to identify and mitigate 17 distinc
 
 ```text
 ML-DDoS/
-├── agent/                         # Autonomous Cognitive Forensics Engine
-│   ├── engine.py                  # ReAct loop, tool dispatcher & retry handler
-│   └── prompt.py                  # Structured audit, explain & mitigation prompts
+├── agent/                         # Evidence-Grounded Cognitive Forensics Engine
+│   ├── engine.py                  # ReAct loop, strict JSON parser, self-correction & tool gate
+│   ├── guardrails.py              # Confidence routing, L4/flood invariants, quote faithfulness & SERA admission
+│   └── prompt.py                  # Truthful Evidence Pack, Holmes Route-1 & anti-injection delimiters
 │
 ├── common/                        # Core Shared Infrastructure
-│   └── storage.py                 # Thread-safe SQLite WAL database & JSONL logger
+│   ├── config.py                  # Unified YAML + .env loader
+│   └── storage.py                 # Thread-safe SQLite WAL (alerts, stats, IPC actions, verified samples)
 │
 ├── configs/                       # Runtime Policies
-│   └── config.yaml                # Detection thresholds, ban durations & network policy
+│   └── config.yaml                # LLM, detection, enforcement, clustering, distillation & security policy
 │
-├── data/                          # Training Datasets & Partitioning Pipeline
-│   ├── raw/                       # Original benchmark corpora
-│   │   ├── CIC-DDoS2019/          # Reflection & volumetric attack traces
-│   │   │   ├── train/             # DNS, LDAP, MSSQL, NTP, NetBIOS, SNMP, SSDP, Syn, TFTP, UDP, UDPLag (11 CSVs)
-│   │   │   └── test/              # LDAP, MSSQL, NetBIOS, Portmap, Syn, UDP, UDPLag (7 CSVs)
-│   │   └── CIC-DoS2017/           # Benign, Botnet, BruteForce, DDoS, DoS, Infiltration, PortScan, WebAttacks (8 CSVs)
-│   ├── parsed/                    # Normalized intermediate dataset (dataset.csv)
-│   └── divided/                   # Balanced train/test partitions (train.parquet, test.parquet)
+├── data/                          # Training Datasets & Parallel Fetcher
+│   ├── fetch.py                   # Parallel HuggingFace CIC dataset downloader with Range resume
+│   ├── raw/                       # CIC-DDoS2019 (train/test) & CIC-DoS2017 CSVs
+│   ├── parsed/                    # Normalized intermediate dataset
+│   └── divided/                   # Train/test partitions
 │
-├── detect/                        # Real-Time Telemetry & Detection Plane
-│   └── gatekeeper.py              # NFStream flow collector & dual ML inference loop
+├── detect/                        # Real-Time & Offline Detection Plane
+│   ├── gatekeeper.py              # NFStream collector, dual ML + TreeSHAP + Z-Score + hot-reload
+│   └── replay.py                  # Offline CSV/Parquet replay with in-RAM MockXDP (Windows/Linux)
 │
-├── docs/                          # Architecture Documentation & References
+├── eval/                          # Scopus Q2/Q1 Reproducible Benchmark Suite
+│   ├── prepare.py                 # Leakage-aware cross-day bundle & stratified anchor generator
+│   └── bench.py                   # Exp 1–4 (Baselines, Decision-Impact, Drift Distillation, Security)
+│
+├── docs/                          # Literature Collection (38 PDFs + PAPERS.md)
 │
 ├── logs/                          # Persistent Runtime Storage
-│   ├── alerts.db                  # SQLite database (indexed alert events & forensic audits)
-│   └── alerts.log                 # Append-only streaming event log
 │
-├── models/                        # Serialized Production Models
-│   ├── XGBoost.pkl                # Multi-class gradient boosted decision tree classifier
-│   ├── IsolationForest.pkl        # Unsupervised novelty anomaly detector
-│   └── labels.pkl                 # LabelEncoder mapping schema
+├── models/                        # Production Models & Anchor Replay Buffer
+│   ├── XGBoost.pkl                # Multi-class gradient boosted classifier (18 classes, 26 features)
+│   ├── IsolationForest.pkl        # Unsupervised anomaly detector
+│   ├── labels.pkl                 # LabelEncoder (18 classes)
+│   └── stats.pkl                  # Per-feature baseline stats for DrLLM Z-Score grounding
 │
-├── prevent/                       # Kernel-Space Data Plane & Enforcement
-│   ├── enforcer.py                # BPF map manager & ban lifecycle thread
-│   └── xdp.c                      # Native C eBPF/XDP filter program
+├── prevent/                       # Kernel-Space Data Plane & Policy Validation
+│   ├── enforcer.py                # BPF map manager, IPC action consumer & stats sync
+│   ├── policy.py                  # Deterministic <1 ms XDP policy validator & packet matcher
+│   └── xdp.c                      # eBPF/XDP C filter (VLAN, LPM whitelist, LRU blacklist, 32-slot rule_map, per-CPU stats)
 │
 ├── scripts/                       # Simulation & Stress-Testing Suites
 │   └── simulate.sh                # 16-in-1 raw socket DDoS attack generator
 │
-├── src/                           # Model Training Pipeline
+├── src/                           # Training & Continual Distillation Pipeline
+│   ├── distill.py                 # Harm-Guarded Continual Distillation (Anchor Replay + Shadow Rollback)
 │   ├── parser.py                  # Raw dataset normalization & cleaning
-│   ├── serializer.py              # Streaming data transformation pipeline
-│   └── trainer.py                 # Multi-class model training & hyperparameter tuning
+│   ├── serializer.py              # Streaming Parquet conversion
+│   └── trainer.py                 # Multi-class XGBoost + IsolationForest training
+│
+├── tests/                         # Automated Pytest Verification Suite
+│   ├── test_phase1.py             # Config, storage migration, IPC, 18-class BM25 RAG, dashboard
+│   ├── test_phase2.py             # Gatekeeper confidence/Z-scores, guardrails, engine, ShieldGPT APIs
+│   └── test_phase345.py           # Distillation/rollback, XDP policy validator, clustering, replay, stats
 │
 ├── tools/                         # ReAct Forensic Tool Implementations
-│   ├── execute.py                 # Kernel unban and dynamic rule executor
-│   ├── rag.py                     # RFC mechanics & mitigation knowledge base
-│   ├── read.py                    # Flow telemetry, metrics & alert reader
-│   └── search.py                  # Recidivism history and subnet cluster search
+│   ├── execute.py                 # Cross-process IPC unban/extend/XDP-rule executor
+│   ├── rag.py                     # 18-class BM25 RFC + MITRE ATT&CK knowledge base
+│   ├── read.py                    # SQLite alert, flow & metric reader
+│   └── search.py                  # Recidivism history & /24 subnet cluster search
 │
 ├── ui/                            # Security Operations Center
-│   └── dashboard.py               # Real-time Web dashboard & background clustering thread
+│   └── dashboard.py               # Real-time Web SOC, coarse clustering, token bucket & ShieldGPT APIs
 │
 ├── requirements.txt               # System Python dependencies
 ├── LICENSE                        # CC BY-NC 4.0 Non-Commercial License
@@ -304,14 +314,14 @@ Define your LLM API credentials in `.env`:
 
 ```ini
 LLM_API_KEY=your_api_key_here
-LLM_API_BASE=https://api.mistral.ai/v1
-LLM_MODEL=mistral-large-latest
+LLM_URL=https://api.xkiro.com/v1
+LLM_MODEL=mistralai/mistral-large-2512
 NETWORK_INTERFACE=eth0
 ```
 
 ### 3. Execution
 
-Execute the defensive components across separate terminals:
+#### Linux Live Mode (eBPF/XDP + NFStream)
 
 ```bash
 # Terminal 1: Launch the Web SOC Console (:8080)
@@ -322,6 +332,19 @@ sudo python3 detect/gatekeeper.py --interface eth0
 
 # Terminal 3: Run traffic attack simulations
 sudo bash scripts/simulate.sh
+```
+
+#### Windows / Linux Offline Replay & Benchmark Mode (No `sudo` / BCC Required)
+
+```bash
+# Replay real CIC-DDoS2019 flows through in-RAM MockXDP + Dual ML into Dashboard DB
+python detect/replay.py --replay data/raw/CIC-DDoS2019/test/Syn.csv --limit 500 --mock-xdp
+
+# Run full unit & integration test suite
+python -m pytest -v tests/
+
+# Run Scopus Q2/Q1 Benchmark Suite (Exp 1–4 -> eval/report.md & eval/results.json)
+python eval/bench.py --cap 2000
 ```
 
 Navigate to `http://localhost:8080` to view live traffic telemetry, in-kernel drop counters, and real-time forensic reasoning chains.

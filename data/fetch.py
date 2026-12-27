@@ -9,16 +9,10 @@ from tqdm import tqdm
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
 
-BASE_DIR = (
-    '/content/drive/MyDrive/ML-DDoS'
-    if os.path.exists('/content/drive/MyDrive/ML-DDoS')
-    else os.path.abspath(
-        os.path.join(
-            os.path.dirname(__file__),
-            '..'
-        )
-        if '__file__' in globals()
-        else '.'
+BASE_DIR = os.path.abspath(
+    os.path.join(
+        os.path.dirname(__file__),
+        '..'
     )
 )
 

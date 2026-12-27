@@ -29,6 +29,7 @@ from common.storage import (
     alerts as db_alerts,
     audit as db_audit,
     audited as db_audited,
+    bump as db_bump,
     metrics as db_metrics,
     DB_PATH
 )
@@ -38,6 +39,36 @@ CLUSTER_CFG = CFG.get("clustering", {})
 SEC_CFG = CFG.get("security", {})
 CLUSTER_BUCKET = max(1, int(CLUSTER_CFG.get("size_bucket", 50)))
 CLUSTER_TTL = max(10, int(CLUSTER_CFG.get("ttl", 600)))
+MAX_CALLS_MIN = max(1, int(CLUSTER_CFG.get("max_calls_min", 30)))
+
+KNOWN_PORTS = {
+    21, 22, 23, 25, 53, 69, 80, 111, 123, 137, 138, 139,
+    161, 389, 443, 445, 1433, 1434, 1900, 3306, 3389, 8080, 8443
+}
+
+
+class Bucket:
+
+    def __init__(self, rate_min=30):
+        self.cap = float(max(1, rate_min))
+        self.tokens = self.cap
+        self.rate = self.cap / 60.0
+        self.last = time.monotonic()
+        self.lock = threading.Lock()
+
+    def allow(self, cost=1.0, now=None):
+        with self.lock:
+            cur = time.monotonic() if now is None else float(now)
+            dt = max(0.0, cur - self.last)
+            self.tokens = min(self.cap, self.tokens + dt * self.rate)
+            self.last = cur
+            if self.tokens >= cost:
+                self.tokens -= cost
+                return True
+            return False
+
+
+LLM_BUCKET = Bucket(MAX_CALLS_MIN)
 
 _ENGINE = None
 AUDIT_CACHE = TTLCache(maxsize=50_000, ttl=3600)
@@ -209,13 +240,62 @@ def get_metrics():
         "system": sys_stats
     }
 
+def _port_band(port):
+    p = int(port or 0)
+    if p <= 1023 or p in KNOWN_PORTS:
+        return str(p)
+    if p < 49152:
+        return "REG"
+    return "EPH"
+
+
+def _size_band(sz):
+    val = max(0.0, float(sz or 0.0))
+    if val < 128:
+        return "TINY"
+    if val < 512:
+        return "SMALL"
+    if val < 1200:
+        return "MED"
+    return "LARGE"
+
+
+def _rate_band(pps):
+    val = max(0.0, float(pps or 0.0))
+    if val < 50:
+        return "LOW"
+    if val < 500:
+        return "MED"
+    if val < 2000:
+        return "HIGH"
+    return "FLOOD"
+
+
+def _flag_band(entry):
+    proto = str(entry.get("protocol", "") or "").upper()
+    if proto != "TCP":
+        return "L4"
+    syn = int(entry.get("syn_count", 0) or 0)
+    ack = int(entry.get("ack_count", 0) or 0)
+    rst = int(entry.get("rst_count", 0) or 0)
+    bwd = int(entry.get("bwd_pkts", 0) or 0)
+    if syn > 0 and ack == 0 and bwd == 0:
+        return "SYN_ONLY"
+    if rst > 0 and bwd == 0:
+        return "RST_ONLY"
+    if bwd > 0 and ack > 0:
+        return "BIDIR"
+    return "OTHER"
+
+
 def sig_key(entry):
     proto = str(entry.get("protocol", "UNKNOWN")).upper()
-    port = int(entry.get("dst_port", 0) or 0)
-    sz = float(entry.get("avg_packet_size", 0.0) or 0.0)
-    bucket = int(sz // CLUSTER_BUCKET) * CLUSTER_BUCKET
+    pband = _port_band(entry.get("dst_port", 0))
+    sband = _size_band(entry.get("avg_packet_size", 0.0))
+    rband = _rate_band(entry.get("pps", 0.0))
+    fband = _flag_band(entry)
     reason = str(entry.get("reason", "")).strip()
-    return f"{proto}:{port}:SIZE{bucket}:{reason}"
+    return f"{proto}:{pband}:{sband}:{rband}:{fband}:{reason}"
 
 def run_auditor():
     while True:
@@ -258,12 +338,22 @@ def run_auditor():
                             )
 
                         else:
+                            if not LLM_BUCKET.allow():
+                                with AUDIT_LOCK:
+                                    AUDIT_KEYS.pop(key, None)
+                                try:
+                                    db_bump("llm_throttled", 1.0)
+                                except Exception:
+                                    pass
+                                continue
+
                             res = eng.react(entry)
                             with AUDIT_LOCK:
-                                SIG_CACHE[k] = (
-                                    res,
-                                    now
-                                )
+                                if res.get("decision") != "UNBLOCK":
+                                    SIG_CACHE[k] = (
+                                        res,
+                                        now
+                                    )
                                 AUDIT_CACHE[key] = res
 
                             update_alerts(
@@ -1722,6 +1812,30 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
             const cls = audit.classification || (dec === 'UNBLOCK' ? 'FALSE_POSITIVE' : 'TRUE_POSITIVE');
             const corr = audit.corrected_attack || (dec === 'UNBLOCK' ? 'Benign' : (a.reason || 'DDoS'));
             const reasonClean = (audit.reason || '').replace(/<[^>]*>/g, '').trim();
+            const band = a.band || audit.band || '';
+            const conf = a.ml_conf ? (Number(a.ml_conf) * 100).toFixed(1) + '%' : '';
+            const ovr = audit.override || '';
+            const faith = (audit.faithful !== undefined && audit.faithful !== null) ? Number(audit.faithful).toFixed(2) : '';
+            const zMap = (a.z_scores && typeof a.z_scores === 'object') ? Object.entries(a.z_scores).slice(0, 4) : [];
+            const guardMeta = [
+                band ? `Band: ${band}` : '',
+                conf ? `ML Conf: ${conf}` : '',
+                ovr ? `Gate: ${ovr}` : '',
+                faith ? `Faithful: ${faith}` : ''
+            ].filter(Boolean);
+            const zHtml = zMap.length
+                ? `<div style="font-size:11px; color:#94a3b8; font-family:var(--font-mono); margin-top:4px;">Z-Scores: ${escapeHtml(zMap.map(([k, v]) => `${k}=${v}`).join(' │ '))}</div>`
+                : '';
+            const guardHtml = (guardMeta.length || zHtml) ? `
+                <div class="tao-step-card" style="border-color: rgba(56, 189, 248, 0.25);">
+                    <div class="tao-step-header">
+                        <span class="tao-step-num" style="color:#38bdf8;">GOVERNANCE & TELEMETRY</span>
+                        <span>${escapeHtml(guardMeta.join(' │ '))}</span>
+                    </div>
+                    ${zHtml}
+                    ${audit.guard_note ? `<div style="font-size:11px; color:#cbd5e1;">Guard: ${escapeHtml(audit.guard_note)}</div>` : ''}
+                </div>
+            ` : '';
 
             let stepsHtml = '';
             if (steps.length > 0) {
@@ -1775,10 +1889,28 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
 
             return `
                 <div class="tao-timeline" style="margin-top: 0;">
+                    ${guardHtml}
                     ${stepsHtml}
                     <div class="tao-verdict-card">
                         <div class="tao-verdict-title">🎯 Final</div>
                         ${reasonClean ? `<div class="tao-verdict-reason">${escapeHtml(reasonClean)}</div>` : ''}
+                    </div>
+                    <div class="tao-step-card" style="border-color: rgba(255, 74, 20, 0.3);">
+                        <div class="tao-step-header">
+                            <span class="tao-step-num">SHIELDGPT ACTIONS</span>
+                        </div>
+                        <div style="display:flex; gap:8px; flex-wrap:wrap; align-items:center;">
+                            <button class="btn-time" onclick="runExplain()">Explain Attack</button>
+                            <select id="mitigate-device" class="btn-time" style="background:#0f172a;">
+                                <option value="ebpf">eBPF</option>
+                                <option value="iptables" selected>iptables</option>
+                                <option value="nft">nft</option>
+                                <option value="cisco">Cisco</option>
+                                <option value="tc">tc</option>
+                            </select>
+                            <button class="btn-time" onclick="runMitigate()">Generate Mitigation</button>
+                        </div>
+                        <pre id="shieldgpt-output" class="tao-obs-text" style="display:none; max-height:220px; margin-top:6px;"></pre>
                     </div>
                 </div>
             `;
@@ -2243,10 +2375,51 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
             }).join('');
         }
 
+        let currentModalAlert = null;
+
+        async function runExplain() {
+            if (!currentModalAlert) return;
+            const out = document.getElementById('shieldgpt-output');
+            if (!out) return;
+            out.style.display = 'block';
+            out.textContent = 'Generating ShieldGPT explanation...';
+            try {
+                const res = await fetch('/api/explain', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ alert: currentModalAlert })
+                }).then(r => r.json());
+                out.textContent = res.status === 'ok' ? (res.explanation || '') : (res.message || 'Explain failed');
+            } catch (err) {
+                out.textContent = 'Error: ' + err;
+            }
+        }
+
+        async function runMitigate() {
+            if (!currentModalAlert) return;
+            const out = document.getElementById('shieldgpt-output');
+            const sel = document.getElementById('mitigate-device');
+            const device = sel ? sel.value : 'iptables';
+            if (!out) return;
+            out.style.display = 'block';
+            out.textContent = `Generating ${device} mitigation rules...`;
+            try {
+                const res = await fetch('/api/mitigate', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ alert: currentModalAlert, device })
+                }).then(r => r.json());
+                out.textContent = res.status === 'ok' ? (res.mitigation || '') : (res.message || 'Mitigation failed');
+            } catch (err) {
+                out.textContent = 'Error: ' + err;
+            }
+        }
+
         function openTaoModal(idx) {
             const alerts = getFilteredAlerts();
             const a = alerts[idx];
             if (!a) return;
+            currentModalAlert = a;
 
             const proto = (a.protocol || 'TCP').toUpperCase();
             const port = a.dst_port || 0;
@@ -2307,6 +2480,52 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
 </html>
 """
 
+DEVICES = ("ebpf", "iptables", "nft", "cisco", "tc")
+
+
+def resolve_alert(body):
+    if isinstance(body.get("alert"), dict):
+        return body["alert"]
+    ip = str(body.get("src_ip", "") or "").strip()
+    ts = body.get("timestamp")
+    if ip:
+        for item in get_alerts(limit=200):
+            if item.get("src_ip") == ip and (ts is None or item.get("timestamp") == ts):
+                return item
+    return None
+
+
+def explain_api(body):
+    alert = resolve_alert(body)
+    if not alert:
+        return 400, {"status": "error", "message": "Missing or unknown alert"}
+    eng = get_engine()
+    if not eng:
+        return 503, {"status": "error", "message": "LLM engine unavailable"}
+    try:
+        text = eng.explain(alert)
+        return 200, {"status": "ok", "explanation": text}
+    except Exception as err:
+        return 500, {"status": "error", "message": str(err)}
+
+
+def mitigate_api(body):
+    alert = resolve_alert(body)
+    if not alert:
+        return 400, {"status": "error", "message": "Missing or unknown alert"}
+    device = str(body.get("device", "iptables") or "iptables").strip().lower()
+    if device not in DEVICES:
+        return 400, {"status": "error", "message": f"Unsupported device: {device}"}
+    eng = get_engine()
+    if not eng:
+        return 503, {"status": "error", "message": "LLM engine unavailable"}
+    try:
+        text = eng.mitigate(alert, device=device)
+        return 200, {"status": "ok", "device": device, "mitigation": text}
+    except Exception as err:
+        return 500, {"status": "error", "message": str(err)}
+
+
 class DashboardHandler(BaseHTTPRequestHandler):
     def _send_json(self, data, code=200):
         self.send_response(code)
@@ -2322,6 +2541,20 @@ class DashboardHandler(BaseHTTPRequestHandler):
         self.send_header("Content-Type", "text/html; charset=utf-8")
         self.end_headers()
         self.wfile.write(html.encode('utf-8'))
+
+    def _read_json(self):
+        try:
+            size = int(self.headers.get("Content-Length", "0") or "0")
+        except Exception:
+            return None
+        if size <= 0 or size > 65536:
+            return None
+        raw = self.rfile.read(size)
+        try:
+            data = json.loads(raw.decode('utf-8'))
+            return data if isinstance(data, dict) else None
+        except Exception:
+            return None
 
     def do_GET(self):
         if self.path == "/" or self.path.startswith("/index"):
@@ -2341,7 +2574,23 @@ class DashboardHandler(BaseHTTPRequestHandler):
             self.send_error(404, "Endpoint not found")
 
     def do_POST(self):
-        self.send_error(404, "Action not found")
+        path = self.path.split("?")[0]
+        if path == "/api/explain":
+            body = self._read_json()
+            if body is None:
+                self._send_json({"status": "error", "message": "Invalid JSON body"}, code=400)
+                return
+            code, payload = explain_api(body)
+            self._send_json(payload, code=code)
+        elif path == "/api/mitigate":
+            body = self._read_json()
+            if body is None:
+                self._send_json({"status": "error", "message": "Invalid JSON body"}, code=400)
+                return
+            code, payload = mitigate_api(body)
+            self._send_json(payload, code=code)
+        else:
+            self.send_error(404, "Action not found")
 
 class ThreadServer(ThreadingMixIn, HTTPServer):
     daemon_threads = True

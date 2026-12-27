@@ -1,5 +1,5 @@
+import ctypes
 import ipaddress
-import json
 import os
 import socket
 import struct
@@ -24,11 +24,11 @@ from common.config import load
 from common.storage import (
     bump,
     complete,
+    metric,
     pending,
-    record,
-    unbans,
-    unbanned
+    record
 )
+from prevent.policy import MAX_RULES, validate as validate_rule
 
 try:
     from bcc import BPF
@@ -83,12 +83,17 @@ class Signature:
         rst_count=0,
         dur_ms=0.0,
         bytes_s=0.0,
-        **kwargs
+        ml_conf=None,
+        ml_entropy=None,
+        top_preds=None,
+        iso_score=None,
+        z_scores=None,
+        band=None
     ):
         self.src_ip = src_ip
         self.protocol = protocol
         self.dst_port = dst_port
-        self.fwd_mean = kwargs.get("fwd_len_mean", fwd_mean)
+        self.fwd_mean = fwd_mean
         self.pps = pps
         self.reason = reason
         self.features = features
@@ -97,14 +102,14 @@ class Signature:
         self.syn_count = syn_count
         self.ack_count = ack_count
         self.rst_count = rst_count
-        self.dur_ms = kwargs.get("flow_duration_ms", dur_ms)
-        self.bytes_s = kwargs.get("flow_bytes_s", bytes_s)
-        self.ml_conf = kwargs.get("ml_conf", None)
-        self.ml_entropy = kwargs.get("ml_entropy", None)
-        self.top_preds = kwargs.get("top_preds", None)
-        self.iso_score = kwargs.get("iso_score", None)
-        self.z_scores = kwargs.get("z_scores", None)
-        self.band = kwargs.get("band", None)
+        self.dur_ms = dur_ms
+        self.bytes_s = bytes_s
+        self.ml_conf = ml_conf
+        self.ml_entropy = ml_entropy
+        self.top_preds = top_preds
+        self.iso_score = iso_score
+        self.z_scores = z_scores
+        self.band = band
 
     @property
     def signature(self):
@@ -131,9 +136,12 @@ class Enforcer:
         self.bpf = None
         self.blacklist_map = None
         self.whitelist_map = None
+        self.rule_map = None
+        self.stats_map = None
 
         self.py_whitelist = []
         self.ban_registry = {}
+        self.rules = {}
         self._offense_counts = {}
 
         self.offense_history = TTLCache(
@@ -231,6 +239,14 @@ class Enforcer:
 
             self.whitelist_map = self.bpf.get_table(
                 "whitelist_map"
+            )
+
+            self.rule_map = self.bpf.get_table(
+                "rule_map"
+            )
+
+            self.stats_map = self.bpf.get_table(
+                "stats_map"
             )
 
             return True
@@ -651,29 +667,71 @@ class Enforcer:
             f"  [-] UNBANNED {ip_str}"
         )
 
+    def add_rule(self, rule, evidence=None, slot=None):
+        res = validate_rule(rule, evidence=evidence)
+        if not res["ok"]:
+            return res
+
+        clean = res["rule"]
+        with self.lock:
+            if slot is None:
+                for i in range(MAX_RULES):
+                    if i not in self.rules:
+                        slot = i
+                        break
+            if slot is None or not (0 <= int(slot) < MAX_RULES):
+                return {"ok": False, "reason": "No free XDP rule slots", "rule": None}
+
+            idx = int(slot)
+            if self.rule_map is not None:
+                leaf = self.rule_map.Leaf()
+                leaf.active = clean["active"]
+                leaf.proto = clean["proto"]
+                leaf.sport = clean["sport"]
+                leaf.dport = clean["dport"]
+                leaf.tcp_mask = clean["tcp_mask"]
+                leaf.tcp_val = clean["tcp_val"]
+                leaf.len_min = clean["len_min"]
+                leaf.len_max = clean["len_max"]
+                leaf.hits = 0
+                self.rule_map[ctypes.c_uint32(idx)] = leaf
+
+            self.rules[idx] = clean
+
+        print(f"  [+] XDP rule loaded [slot={idx}] {clean}")
+        return {"ok": True, "slot": idx, "rule": clean, "latency_ms": res["latency_ms"]}
+
+    def del_rule(self, slot):
+        idx = int(slot)
+        with self.lock:
+            self.rules.pop(idx, None)
+            if self.rule_map is not None and 0 <= idx < MAX_RULES:
+                try:
+                    leaf = self.rule_map.Leaf()
+                    leaf.active = 0
+                    self.rule_map[ctypes.c_uint32(idx)] = leaf
+                except Exception:
+                    pass
+        print(f"  [-] XDP rule cleared [slot={idx}]")
+
+    def sync_stats(self):
+        if self.stats_map is None:
+            return
+        try:
+            vals = self.stats_map[ctypes.c_uint32(0)]
+            passed = sum(int(v.passed_pkts) for v in vals)
+            dropped = sum(int(v.dropped_pkts) for v in vals)
+            r_drops = sum(int(v.rule_drops) for v in vals)
+            metric("xdp_pass_pkts", float(passed))
+            metric("xdp_drop_pkts", float(dropped))
+            metric("xdp_rule_drops", float(r_drops))
+        except Exception:
+            pass
+
     def _memory_manager(self):
         while True:
             try:
                 now = time.time()
-
-                items = unbans()
-
-                with self.lock:
-                    need_unban = [
-                        ip for ip in items
-                        if ip in self.ban_registry
-                    ]
-                    stale = [
-                        ip for ip in items
-                        if ip not in self.ban_registry
-                    ]
-
-                for ip in need_unban:
-                    self.unban_ip(ip)
-                    unbanned(ip)
-
-                for ip in stale:
-                    unbanned(ip)
 
                 for act in pending():
                     kind = act.get("kind")
@@ -681,10 +739,15 @@ class Enforcer:
                     data = act.get("payload") or {}
                     if kind == "unban" and ip:
                         self.unban_ip(ip)
-                        unbanned(ip)
                     elif kind == "extend" and ip:
                         self.extend_ip(ip, data.get("ttl", 3600))
+                    elif kind == "add_rule":
+                        self.add_rule(data.get("rule"), evidence=data.get("evidence"), slot=data.get("slot"))
+                    elif kind == "del_rule" and "slot" in data:
+                        self.del_rule(data["slot"])
                     complete(act["id"])
+
+                self.sync_stats()
 
                 with self.lock:
                     expired = [

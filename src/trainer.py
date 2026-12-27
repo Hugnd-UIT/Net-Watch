@@ -12,29 +12,15 @@ from sklearn.ensemble import IsolationForest
 from sklearn.metrics import classification_report
 
 
-BASE_DIR = (
-    '/content/drive/MyDrive/ML-DDoS'
-    if os.path.exists('/content/drive/MyDrive/ML-DDoS')
-    else os.path.abspath(
-        os.path.join(
-            os.path.dirname(__file__),
-            '..'
-        )
-        if '__file__' in globals()
-        else '.'
+ROOT = os.path.abspath(
+    os.path.join(
+        os.path.dirname(__file__),
+        '..'
     )
 )
 
-DATA_DIR = os.path.join(
-    BASE_DIR,
-    'data',
-    'divided'
-)
-
-MODELS_DIR = os.path.join(
-    BASE_DIR,
-    'models'
-)
+DATA_DIR = os.path.join(ROOT, 'data', 'divided')
+MODELS_DIR = os.path.join(ROOT, 'models')
 
 os.makedirs(MODELS_DIR, exist_ok=True)
 

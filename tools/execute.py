@@ -17,6 +17,7 @@ if ROOT_DIR not in sys.path:
 
 from common.config import load
 from common.storage import enqueue
+from prevent.policy import validate as validate_rule
 
 ENFORCER_REF = None
 
@@ -98,6 +99,35 @@ def execute_extend(src_ip, ttl_seconds=3600):
             "action": "extend_ban",
             "message": str(err)
         })
+
+
+def execute_rule(rule, evidence=None, slot=None):
+    global ENFORCER_REF
+    check = validate_rule(rule, evidence=evidence)
+    if not check["ok"]:
+        return json.dumps({
+            "status": "rejected",
+            "action": "add_rule",
+            "reason": check["reason"],
+            "latency_ms": check["latency_ms"]
+        })
+
+    if ENFORCER_REF is not None and hasattr(ENFORCER_REF, "add_rule"):
+        res = ENFORCER_REF.add_rule(check["rule"], evidence=evidence, slot=slot)
+        return json.dumps({"status": "ok" if res["ok"] else "error", "mode": "direct", **res})
+
+    try:
+        aid = enqueue("add_rule", "", {"rule": check["rule"], "evidence": evidence, "slot": slot})
+        return json.dumps({
+            "status": "ok",
+            "action": "add_rule",
+            "mode": "ipc",
+            "action_id": aid,
+            "rule": check["rule"],
+            "latency_ms": check["latency_ms"]
+        })
+    except Exception as err:
+        return json.dumps({"status": "error", "action": "add_rule", "message": str(err)})
 
 
 def execute_command(cmd_str):

@@ -61,6 +61,8 @@ data/divided/**/*
 
 !models/
 !models/*
+eval/bundle.npz
+models/anchor.npz
 
 *.pt
 *.pth

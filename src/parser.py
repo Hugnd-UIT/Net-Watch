@@ -1,72 +1,27 @@
+import glob
 import os
 import sys
-import glob
-import time
-import shutil
-import joblib
 import traceback
+from collections import Counter
+import joblib
 import numpy as np
 import pandas as pd
-import pyarrow as pa
-import pyarrow.parquet as pq
-from collections import Counter
 from sklearn.preprocessing import LabelEncoder
 
 
-BASE_DIR = (
-    '/content/drive/MyDrive/ML-DDoS'
-    if os.path.exists('/content/drive/MyDrive/ML-DDoS')
-    else os.path.abspath(
-        os.path.join(
-            os.path.dirname(__file__),
-            '..'
-        )
-        if '__file__' in globals()
-        else '.'
+ROOT = os.path.abspath(
+    os.path.join(
+        os.path.dirname(__file__),
+        '..'
     )
 )
 
-DATA_DIR = os.path.join(
-    BASE_DIR,
-    'data'
-)
-
-DOS_DIR = os.path.join(
-    DATA_DIR,
-    'raw',
-    'CIC-DoS2017'
-)
-
-DDOS_DIR = os.path.join(
-    DATA_DIR,
-    'raw',
-    'CIC-DDoS2019'
-)
-
-if not os.path.exists(DOS_DIR):
-    fallback_dos = os.path.join(DATA_DIR, 'CIC-DoS2017')
-    if os.path.exists(fallback_dos):
-        DOS_DIR = fallback_dos
-
-if not os.path.exists(DDOS_DIR):
-    fallback_ddos = os.path.join(DATA_DIR, 'CIC-DDoS2019')
-    if os.path.exists(fallback_ddos):
-        DDOS_DIR = fallback_ddos
-
-DIVIDED_DIR = os.path.join(
-    DATA_DIR,
-    'divided'
-)
-
-PARSED_DIR = os.path.join(
-    DATA_DIR,
-    'parsed'
-)
-
-MODELS_DIR = os.path.join(
-    BASE_DIR,
-    'models'
-)
+DATA_DIR = os.path.join(ROOT, 'data')
+DOS_DIR = os.path.join(DATA_DIR, 'raw', 'CIC-DoS2017')
+DDOS_DIR = os.path.join(DATA_DIR, 'raw', 'CIC-DDoS2019')
+DIVIDED_DIR = os.path.join(DATA_DIR, 'divided')
+PARSED_DIR = os.path.join(DATA_DIR, 'parsed')
+MODELS_DIR = os.path.join(ROOT, 'models')
 
 os.makedirs(DIVIDED_DIR, exist_ok=True)
 os.makedirs(PARSED_DIR, exist_ok=True)
@@ -352,26 +307,12 @@ def split(df):
             joblib.dump(le, le_path)
             print(f"[+] Saved encoder: {le_path}")
 
-        train_path = os.path.join(
-            DIVIDED_DIR,
-            'train.csv'
-        )
+        train_path = os.path.join(DIVIDED_DIR, 'train.csv')
+        test_path = os.path.join(DIVIDED_DIR, 'test.csv')
 
-        test_path = os.path.join(
-            DIVIDED_DIR,
-            'test.csv'
-        )
-
-        temp_dir = '/content' if os.path.exists('/content') and os.path.isdir('/content') else ('/tmp' if os.path.exists('/tmp') and os.path.isdir('/tmp') else DIVIDED_DIR)
-        local_train = os.path.join(temp_dir, 'train.csv') if temp_dir != DIVIDED_DIR else train_path
-        local_test = os.path.join(temp_dir, 'test.csv') if temp_dir != DIVIDED_DIR else test_path
-
-        for p in [train_path, test_path, local_train, local_test]:
+        for p in (train_path, test_path):
             if os.path.exists(p):
-                try:
-                    os.remove(p)
-                except Exception:
-                    pass
+                os.remove(p)
 
         first_train = True
         first_test = True
@@ -400,7 +341,7 @@ def split(df):
 
                 if not train_chunk.empty:
                     train_chunk.to_csv(
-                        local_train,
+                        train_path,
                         mode='a',
                         header=first_train,
                         index=False
@@ -410,7 +351,7 @@ def split(df):
 
                 if not test_chunk.empty:
                     test_chunk.to_csv(
-                        local_test,
+                        test_path,
                         mode='a',
                         header=first_test,
                         index=False
@@ -424,11 +365,6 @@ def split(df):
                 print(f"\n[!] Error in chunk {i}: {e}")
                 traceback.print_exc()
                 raise e
-
-        if local_train != train_path:
-            shutil.move(local_train, train_path)
-        if local_test != test_path:
-            shutil.move(local_test, test_path)
 
         print(f"[+] Saved train: {train_path} ({train_count:,} rows)")
         print(f"[+] Saved test: {test_path} ({test_count:,} rows)")

@@ -1,5 +1,6 @@
 import argparse
-import fcntl
+import hashlib
+import math
 import os
 import socket
 import struct
@@ -7,13 +8,21 @@ import sys
 import time
 import warnings
 
+try:
+    import fcntl
+except ImportError:
+    fcntl = None
+
 warnings.filterwarnings('ignore')
 
 import joblib
 import numpy as np
 import xgboost as xgb
 
-from nfstream import NFStreamer
+try:
+    from nfstream import NFStreamer
+except ImportError:
+    NFStreamer = None
 
 FEATURES = [
     'Flow Duration',
@@ -56,11 +65,8 @@ if ROOT_DIR not in sys.path:
 
 from common.config import load as load_cfg
 from common.storage import bump
-
-try:
-    from prevent.enforcer import Enforcer, Signature
-except ImportError:
-    from enforcer import Enforcer, Signature
+from agent.guardrails import route as route_band
+from prevent.enforcer import Enforcer, Signature
 
 CFG = load_cfg()
 DET = CFG.get("detection", {})
@@ -98,6 +104,11 @@ ISO_PATH = os.path.join(
 LABELS_PATH = os.path.join(
     MODELS_DIR,
     'labels.pkl'
+)
+
+STATS_PATH = os.path.join(
+    MODELS_DIR,
+    'stats.pkl'
 )
 
 XDP_PATH = os.path.join(
@@ -217,6 +228,10 @@ def load_models():
                 LABELS_PATH
             )
 
+            stats = None
+            if os.path.exists(STATS_PATH):
+                stats = joblib.load(STATS_PATH)
+
         print(
             f"  [+] XGBoost model loaded: {type(xgb_model).__name__}"
         )
@@ -238,7 +253,12 @@ def load_models():
             f"      Path: {LABELS_PATH}"
         )
 
-        return xgb_model, iso_model, label_encoder
+        if stats is not None:
+            print(
+                f"  [+] Baseline stats loaded: {len(stats)} features"
+            )
+
+        return xgb_model, iso_model, label_encoder, stats
 
     except Exception as exc:
         print(
@@ -543,6 +563,165 @@ def extract_features(flow):
     return features
 
 
+def flow_id(src, dst, sport, dport, proto):
+    raw = f"{src}:{sport}-{dst}:{dport}/{proto}".encode("utf-8")
+    return hashlib.sha1(raw).hexdigest()[:12]
+
+
+def zscore(vec, stats, top=5):
+    if not stats:
+        return {}
+    arr = np.asarray(vec, dtype=np.float64).reshape(-1)
+    devs = []
+    for idx, name in enumerate(FEATURES):
+        if idx >= len(arr):
+            break
+        info = stats.get(name)
+        if not isinstance(info, dict):
+            continue
+        std = float(info.get('std', 0.0) or 0.0)
+        mean = float(info.get('mean', 0.0) or 0.0)
+        if std <= 1e-9:
+            continue
+        z = (float(arr[idx]) - mean) / std
+        if math.isfinite(z):
+            devs.append((name, round(z, 2)))
+    devs.sort(key=lambda x: abs(x[1]), reverse=True)
+    return dict(devs[:top])
+
+
+def score(vec, model, iso, enc, stats=None, flow=None, cfg=None):
+    det = (cfg or CFG).get("detection", {})
+    arr = np.asarray(vec, dtype=np.float32)
+    if arr.ndim == 1:
+        arr = arr.reshape(1, -1)
+
+    probs = None
+    shap_map = {}
+    if hasattr(model, 'predict') and 'Booster' in type(model).__name__:
+        dmat = xgb.DMatrix(arr, feature_names=FEATURES)
+        raw = np.asarray(model.predict(dmat), dtype=np.float64)
+        if raw.ndim == 2:
+            probs = raw[0]
+            pred = int(np.argmax(probs))
+        else:
+            pred = int(raw[0])
+    elif hasattr(model, 'predict_proba'):
+        probs = np.asarray(model.predict_proba(arr)[0], dtype=np.float64)
+        pred = int(np.argmax(probs))
+    else:
+        raw = model.predict(arr)
+        pred = int(raw[0]) if isinstance(raw, (list, np.ndarray)) else int(raw)
+
+    conf = 0.0
+    ent = 0.0
+    top_preds = []
+    if probs is not None and len(probs) > 0:
+        safe = np.clip(probs, 1e-12, 1.0)
+        safe = safe / np.sum(safe)
+        conf = round(float(np.max(safe)), 4)
+        ent = round(
+            float(-np.sum(safe * np.log(safe)) / max(math.log(len(safe)), 1.0)),
+            4
+        )
+        order = np.argsort(safe)[::-1][:3]
+        for idx in order:
+            lbl = str(enc.inverse_transform([int(idx)])[0]) if enc is not None else f"Class {idx}"
+            top_preds.append([lbl, round(float(safe[idx]), 4)])
+
+    benign_idx = None
+    if enc is not None and 'Benign' in enc.classes_:
+        benign_idx = int(enc.transform(['Benign'])[0])
+
+    attack = False
+    reason = "Benign"
+    if benign_idx is not None and pred != benign_idx:
+        attack = True
+        reason = str(enc.inverse_transform([pred])[0])
+    elif benign_idx is None and pred != 0:
+        attack = True
+        reason = f"Class {pred}"
+
+    iso_val = 0.0
+    if iso is not None:
+        with warnings.catch_warnings():
+            warnings.simplefilter('ignore')
+            iso_val = round(float(iso.score_samples(arr)[0]), 4)
+        offset = float(getattr(iso, 'offset_', -0.5))
+        if not attack:
+            syn = float(getattr(flow, 'bidirectional_syn_packets', arr[0][16])) if flow is not None else float(arr[0][16])
+            ack = float(getattr(flow, 'bidirectional_ack_packets', arr[0][19])) if flow is not None else float(arr[0][19])
+            rst = float(getattr(flow, 'bidirectional_rst_packets', arr[0][17])) if flow is not None else float(arr[0][17])
+            if flow is not None:
+                dur = max(float(getattr(flow, 'bidirectional_duration_ms', 1.0)) / 1000.0, 0.001)
+                rate = float(getattr(flow, 'bidirectional_packets', 1)) / dur
+            else:
+                rate = float(arr[0][11])
+
+            deep = bool(iso_val < (offset - float(det.get('iso_margin', 0.08))))
+            flood = bool(
+                (syn > int(det.get('flood_syn', 10)) and ack == 0)
+                or (rst > int(det.get('flood_rst', 20)))
+                or (rate > float(det.get('flood_pps', 1500.0)))
+            )
+            if deep and flood:
+                attack = True
+                reason = "Zero-Day"
+
+    z_map = zscore(arr[0], stats, top=5) if attack else {}
+    if attack and hasattr(model, 'predict') and 'Booster' in type(model).__name__:
+        try:
+            dmat = xgb.DMatrix(arr, feature_names=FEATURES)
+            contribs = np.asarray(model.predict(dmat, pred_contribs=True), dtype=np.float64)
+            if contribs.ndim == 3:
+                vals = contribs[0, pred, :-1]
+            else:
+                vals = contribs[0, :-1]
+            ranked = sorted(
+                ((FEATURES[i], round(float(vals[i]), 4)) for i in range(len(FEATURES))),
+                key=lambda x: abs(x[1]),
+                reverse=True
+            )
+            shap_map = dict(ranked[:5])
+        except Exception:
+            shap_map = {}
+
+    band = route_band(
+        {"reason": reason, "ml_conf": conf, "ml_entropy": ent},
+        cfg=cfg or CFG
+    ) if attack else "BENIGN"
+
+    return {
+        "attack": attack,
+        "reason": reason,
+        "ml_conf": conf,
+        "ml_entropy": ent,
+        "top_preds": top_preds,
+        "iso_score": iso_val,
+        "z_scores": z_map,
+        "shap": shap_map,
+        "band": band
+    }
+
+
+def reload(state):
+    updated = False
+    for key, path in (("xgb", XGB_PATH), ("iso", ISO_PATH)):
+        if not os.path.exists(path):
+            continue
+        try:
+            mtime = os.path.getmtime(path)
+            if mtime > state.get(f"{key}_mtime", 0.0):
+                with warnings.catch_warnings():
+                    warnings.simplefilter('ignore')
+                    state[key] = joblib.load(path)
+                state[f"{key}_mtime"] = mtime
+                updated = True
+        except Exception:
+            pass
+    return updated
+
+
 def _banner(
     title,
     width=65
@@ -607,13 +786,14 @@ def main():
         "3/4  INITIALIZING MACHINE LEARNING..."
     )
 
-    xgb_model, iso_model, label_encoder = load_models()
-
-    benign_idx = None
-    if 'Benign' in label_encoder.classes_:
-        benign_idx = int(
-            label_encoder.transform(['Benign'])[0]
-        )
+    xgb_model, iso_model, label_encoder, stats = load_models()
+    models_state = {
+        "xgb": xgb_model,
+        "iso": iso_model,
+        "xgb_mtime": os.path.getmtime(XGB_PATH) if os.path.exists(XGB_PATH) else 0.0,
+        "iso_mtime": os.path.getmtime(ISO_PATH) if os.path.exists(ISO_PATH) else 0.0
+    }
+    last_check = time.time()
 
     _banner(
         "4/4  CONFIGURING EGRESS..."
@@ -649,6 +829,14 @@ def main():
 
         for flow in streamer:
             try:
+                now = time.time()
+                if now - last_check >= 30.0:
+                    last_check = now
+                    if reload(models_state):
+                        xgb_model = models_state["xgb"]
+                        iso_model = models_state["iso"]
+                        print("  [*] Hot-reloaded updated ML models")
+
                 if ":" in flow.src_ip:
                     continue
 
@@ -659,68 +847,17 @@ def main():
                     continue
 
                 features = extract_features(flow)
-
-                if hasattr(xgb_model, 'predict') and 'Booster' in type(xgb_model).__name__:
-                    dmat = xgb.DMatrix(
-                        features,
-                        feature_names=FEATURES
-                    )
-                    probs = xgb_model.predict(dmat)
-                    pred_val = int(np.argmax(probs, axis=1)[0])
-                else:
-                    prediction = xgb_model.predict(features)
-                    if isinstance(prediction, (list, np.ndarray)):
-                        pred_val = int(prediction[0])
-                    else:
-                        pred_val = int(prediction)
-
-                is_attack = False
-                reason = ""
-
-                if benign_idx is not None and pred_val != benign_idx:
-                    is_attack = True
-                    class_name = label_encoder.inverse_transform([pred_val])[0]
-                    reason = str(class_name)
-                elif benign_idx is None and pred_val != 0:
-                    is_attack = True
-                    reason = f"Class {pred_val}"
-
-                if not is_attack and iso_model is not None:
-                    score = float(
-                        iso_model.score_samples(features)[0]
-                    )
-
-                    offset = float(
-                        getattr(
-                            iso_model,
-                            'offset_',
-                            -0.5
-                        )
-                    )
-
-                    dur = max(
-                        float(getattr(flow, 'bidirectional_duration_ms', 1.0)) / 1000.0,
-                        0.001
-                    )
-
-                    rate = (
-                        float(getattr(flow, 'bidirectional_packets', 1))
-                        / dur
-                    )
-
-                    is_deep = bool(
-                        score < (offset - float(DET.get('iso_margin', 0.08)))
-                    )
-
-                    has_flood = bool(
-                        (getattr(flow, 'bidirectional_syn_packets', 0) > int(DET.get('flood_syn', 10)) and getattr(flow, 'bidirectional_ack_packets', 0) == 0)
-                        or (getattr(flow, 'bidirectional_rst_packets', 0) > int(DET.get('flood_rst', 20)))
-                        or (rate > float(DET.get('flood_pps', 1500.0)))
-                    )
-
-                    if is_deep and has_flood:
-                        is_attack = True
-                        reason = "Zero-Day"
+                res = score(
+                    features,
+                    xgb_model,
+                    iso_model,
+                    label_encoder,
+                    stats=stats,
+                    flow=flow,
+                    cfg=CFG
+                )
+                is_attack = res["attack"]
+                reason = res["reason"]
 
                 if not is_attack:
                     try:
@@ -751,7 +888,13 @@ def main():
                             ack_count=int(getattr(flow, 'bidirectional_ack_packets', 0)),
                             rst_count=int(getattr(flow, 'bidirectional_rst_packets', 0)),
                             dur_ms=float(getattr(flow, 'bidirectional_duration_ms', 0.0)),
-                            bytes_s=bytes_total / dur
+                            bytes_s=bytes_total / dur,
+                            ml_conf=res["ml_conf"],
+                            ml_entropy=res["ml_entropy"],
+                            top_preds=res["top_preds"],
+                            iso_score=res["iso_score"],
+                            z_scores=res["z_scores"],
+                            band=res["band"]
                         )
 
                         count, ttl_secs = enforcer.block_ip(sig)

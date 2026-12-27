@@ -22,13 +22,13 @@ from agent.engine import Engine
 from ui import dashboard
 
 
-def test_config_loads_and_aliases(tmp_path, monkeypatch):
+def test_config_loads(tmp_path, monkeypatch):
     cfg_file = tmp_path / "config.yaml"
     cfg_file.write_text("llm:\n  timeout: 45\nclustering:\n  size_bucket: 50\n", encoding="utf-8")
     env_file = tmp_path / ".env"
-    env_file.write_text("LLM_API_BASE=https://api.xkiro.com/v1\nLLM_MODEL=mistralai/mistral-large-2512\nNETWORK_INTERFACE=ens33\n", encoding="utf-8")
+    env_file.write_text("LLM_URL=https://api.xkiro.com/v1\nLLM_MODEL=mistralai/mistral-large-2512\nNETWORK_INTERFACE=ens33\n", encoding="utf-8")
 
-    for k in ("LLM_URL", "LLM_API_BASE", "LLM_MODEL", "LLM_API_KEY", "NETWORK_INTERFACE"):
+    for k in ("LLM_URL", "LLM_MODEL", "LLM_API_KEY", "NETWORK_INTERFACE"):
         monkeypatch.delenv(k, raising=False)
 
     cfg = config.load(path=str(cfg_file), env=str(env_file))
@@ -220,8 +220,8 @@ def test_dashboard_ttlcache_and_honest_metrics(tmp_path, monkeypatch):
     assert len(rows) == 1
     assert rows[0]["audit"]["decision"] == "KEEP_BLOCK"
 
-    # Signature key uses configured bucket (50)
-    assert dashboard.sig_key(rows[0]) == "UDP:123:SIZE450:NTP"
+    # Signature key uses behavioral coarse clustering
+    assert dashboard.sig_key(rows[0]) == "UDP:123:SMALL:HIGH:L4:NTP"
 
     # Real system stats returned, no fabricated TN formula in HTML
     m = dashboard.get_metrics()
@@ -235,7 +235,7 @@ def test_engine_cloud_api_and_no_shell_tool(tmp_path, monkeypatch):
         "llm:\n  url: https://api.xkiro.com/v1\n  model: mistralai/mistral-large-2512\n  api_key: test-key\n",
         encoding="utf-8"
     )
-    for k in ("LLM_URL", "LLM_API_BASE", "LLM_MODEL", "LLM_API_KEY"):
+    for k in ("LLM_URL", "LLM_MODEL", "LLM_API_KEY"):
         monkeypatch.delenv(k, raising=False)
 
     eng = Engine(config_file=str(cfg_file))

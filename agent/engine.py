@@ -6,6 +6,8 @@ import json
 import requests
 
 from common.config import load as load_cfg
+from common.storage import remember
+from agent.guardrails import admit as guard_admit, verify as guard_verify
 from agent.prompt import (
     SYSTEM_PROMPT,
     react_prompt,
@@ -130,6 +132,114 @@ def normalize(
     return fallback
 
 
+def parse(text, fallback="SYN"):
+    raw = str(text or "").strip()
+    data = None
+
+    fenced = re.search(r"```(?:json)?\s*(\{[\s\S]*?\})\s*```", raw, flags=re.IGNORECASE)
+    cand = fenced.group(1) if fenced else None
+    if not cand:
+        marker = re.search(r"Final JSON:\s*(\{[\s\S]*\})", raw, flags=re.IGNORECASE)
+        if marker:
+            cand = marker.group(1)
+    if not cand:
+        brace = re.search(r"(\{[\s\S]*\"decision\"[\s\S]*\})", raw)
+        if brace:
+            cand = brace.group(1)
+
+    if cand:
+        try:
+            obj = json.loads(cand)
+            if isinstance(obj, dict) and "decision" in obj:
+                data = obj
+        except Exception:
+            data = None
+
+    if data is not None:
+        dec = str(data.get("decision", "KEEP_BLOCK") or "KEEP_BLOCK").strip().upper()
+        if dec not in ("KEEP_BLOCK", "UNBLOCK"):
+            dec = "KEEP_BLOCK"
+
+        cls = str(data.get("classification", "") or "").strip().upper()
+        if cls not in ("TRUE_POSITIVE", "MISCLASSIFIED_ATTACK", "FALSE_POSITIVE"):
+            cls = "FALSE_POSITIVE" if dec == "UNBLOCK" else "TRUE_POSITIVE"
+
+        corr = str(data.get("corrected_attack", "") or "").strip()
+        if dec == "UNBLOCK":
+            corr = "Benign"
+        elif not corr or corr.upper() == "NONE":
+            corr = normalize(fallback, fallback=fallback)
+        else:
+            corr = normalize(corr, fallback=fallback)
+
+        quotes = data.get("key_evidence", [])
+        if isinstance(quotes, str):
+            quotes = [quotes]
+        elif not isinstance(quotes, list):
+            quotes = []
+        quotes = [str(q).strip() for q in quotes if str(q).strip()]
+
+        reason = str(data.get("reason", "") or "").strip()
+        if "misclass" in reason.lower() and cls == "TRUE_POSITIVE" and dec == "KEEP_BLOCK":
+            cls = "MISCLASSIFIED_ATTACK"
+
+        return {
+            "decision": dec,
+            "classification": cls,
+            "corrected_attack": corr,
+            "key_evidence": quotes,
+            "reason": reason,
+            "structured": True
+        }
+
+    # Legacy regex fallback
+    dec = "KEEP_BLOCK"
+    match_ans = re.search(r"Final Answer:\s*[*_]*([A-Z_]+)", raw)
+    if match_ans:
+        val = match_ans.group(1).strip().upper()
+        if val in ("KEEP_BLOCK", "UNBLOCK"):
+            dec = val
+
+    cls = "FALSE_POSITIVE" if dec == "UNBLOCK" else "TRUE_POSITIVE"
+    match_class = re.search(r"Classification:\s*[*_]*([A-Z_]+)", raw)
+    if match_class:
+        cls = match_class.group(1).strip().upper()
+
+    corr = "Benign" if dec == "UNBLOCK" else fallback
+    match_attack = re.search(r"Corrected_Attack:\s*[*_]*([^\n*]+)", raw)
+    if match_attack:
+        val = match_attack.group(1).strip().replace('*', '').strip()
+        if val.upper() != "NONE":
+            corr = val
+
+    if dec == "UNBLOCK":
+        corr = "Benign"
+    else:
+        corr = normalize(corr, fallback=fallback)
+
+    match_reason = re.search(
+        r"Reason:\s*([\s\S]+?)(?=\n\s*(?:Final Answer|Final JSON|Classification|Corrected_Attack|Action|Thought)|$)",
+        raw
+    )
+    if match_reason:
+        reason = match_reason.group(1).strip()
+    else:
+        parts = raw.split("Final Answer:")
+        reason = parts[0].strip() if len(parts) > 1 else raw
+
+    if "misclass" in reason.lower() and cls == "TRUE_POSITIVE" and dec == "KEEP_BLOCK":
+        cls = "MISCLASSIFIED_ATTACK"
+
+    return {
+        "decision": dec,
+        "classification": cls,
+        "corrected_attack": corr,
+        "key_evidence": [],
+        "reason": reason,
+        "structured": False
+    }
+
+
 class Engine:
 
     def __init__(self, config_file=None):
@@ -231,6 +341,13 @@ class Engine:
         return choices[0]["message"]["content"].strip()
 
     def dispatch(self, action_name, action_input):
+        if action_name == "execute_unban":
+            return (
+                "Policy: Direct execute_unban is gated. "
+                "Issue Final JSON with decision='UNBLOCK' and verbatim key_evidence "
+                "so the Safety Gate can verify invariants first."
+            )
+
         func = self.tools.get(action_name)
         if not func:
             return f"Error: Tool '{action_name}' is not recognized. Valid tools: {list(self.tools.keys())}"
@@ -255,12 +372,77 @@ class Engine:
         except Exception as err:
             return f"Error executing tool '{action_name}': {err}"
 
+    def _finalize(self, alert, response, msgs, history, pack, subnet_obs, step):
+        fallback = alert.get("reason", "SYN")
+        verdict = parse(response, fallback=fallback)
+
+        # 1 self-correction retry if output was not valid JSON or missed key_evidence
+        if not verdict.get("structured") or not verdict.get("key_evidence"):
+            msgs.append({"role": "assistant", "content": response})
+            msgs.append({
+                "role": "user",
+                "content": (
+                    "Observation: Format error — respond with valid `Final JSON:` containing "
+                    "decision, classification, corrected_attack, key_evidence (at least 1 exact verbatim quote "
+                    "from the Evidence Pack or Observations), and reason."
+                )
+            })
+            retry = self.query("", messages=msgs)
+            fixed = parse(retry, fallback=fallback)
+            if fixed.get("structured"):
+                response = retry
+                verdict = fixed
+
+        checked = guard_verify(
+            alert,
+            verdict,
+            pack=pack,
+            subnet=subnet_obs,
+            cfg=self.cfg
+        )
+
+        if checked["decision"] == "UNBLOCK" and checked.get("override") == "SAFE_UNBLOCK":
+            execute_unban(alert.get("src_ip", ""))
+
+        history.append({"role": "assistant", "content": response})
+
+        result = {
+            "decision": checked["decision"],
+            "classification": checked["classification"],
+            "corrected_attack": checked["corrected_attack"],
+            "reason": checked["reason"],
+            "key_evidence": checked.get("key_evidence", []),
+            "override": checked.get("override", "NONE"),
+            "guard_note": checked.get("guard_note", ""),
+            "faithful": checked.get("faithful", 0.0),
+            "band": checked.get("band", ""),
+            "harm_blocked": checked.get("harm_blocked", False),
+            "steps": step,
+            "history": history
+        }
+
+        feats = alert.get("features")
+        if isinstance(feats, list) and len(feats) == 26:
+            ok, score = guard_admit(result, alert)
+            if ok:
+                try:
+                    remember(
+                        label=result["corrected_attack"],
+                        features=feats,
+                        conf=score,
+                        faithful=result["faithful"]
+                    )
+                except Exception:
+                    pass
+
+        return result
+
     def react(self, alert, max_steps=5):
-        decision = "KEEP_BLOCK"
-        reason = ""
         history = []
+        subnet_obs = None
 
         user_prompt = react_prompt(alert)
+        pack_parts = [user_prompt]
         msgs = [
             {"role": "system", "content": SYSTEM_PROMPT},
             {"role": "user", "content": user_prompt}
@@ -269,13 +451,26 @@ class Engine:
         for step in range(1, max_steps + 1):
             response = self.query("", messages=msgs)
 
-            match_action = re.search(r"Action:\s*[`'\"]?([a-zA-Z0-9_]+)[`'\"]?\s*(?:\((.*?)\)|:\s*([^\n]+))", response)
-            tools_count = len([h for h in history if h.get("role") == "user" and h.get("content", "").startswith("Observation:")])
+            match_action = re.search(
+                r"Action:\s*[`'\"]?([a-zA-Z0-9_]+)[`'\"]?\s*(?:\((.*?)\)|:\s*([^\n]+))",
+                response
+            )
+            tools_count = len([
+                h for h in history
+                if h.get("role") == "user" and h.get("content", "").startswith("Observation:")
+            ])
 
             if match_action:
                 action_name = match_action.group(1).strip()
                 action_input = (match_action.group(2) or match_action.group(3) or "").strip()
                 obs = self.dispatch(action_name, action_input)
+                pack_parts.append(obs)
+
+                if action_name == "search_subnet":
+                    try:
+                        subnet_obs = json.loads(obs)
+                    except Exception:
+                        pass
 
                 history.append({"role": "assistant", "content": response})
                 history.append({"role": "user", "content": f"Observation: {obs}"})
@@ -283,153 +478,51 @@ class Engine:
                 msgs.append({"role": "user", "content": f"Observation: {obs}"})
                 continue
 
-            if "Final Answer:" in response:
+            is_final = (
+                "Final JSON:" in response
+                or "Final Answer:" in response
+                or '"decision"' in response
+            )
+            if is_final:
                 if tools_count < 2 and step < max_steps:
                     msgs.append({"role": "assistant", "content": response})
-                    msgs.append({"role": "user", "content": "Observation: Rule violation - you must call at least 2 tools (e.g. read_alert, search_history) before issuing Final Answer. Please call a tool now."})
+                    msgs.append({
+                        "role": "user",
+                        "content": "Observation: Rule violation - you must call at least 2 tools (e.g. read_alert, search_history) before issuing Final JSON. Please call a tool now."
+                    })
                     continue
 
-                match_ans = re.search(
-                    r"Final Answer:\s*[*_]*([A-Z_]+)",
-                    response
+                return self._finalize(
+                    alert,
+                    response,
+                    msgs,
+                    history,
+                    "\n".join(pack_parts),
+                    subnet_obs,
+                    step
                 )
-                if match_ans:
-                    decision = match_ans.group(1).strip()
-
-                classification = "TRUE_POSITIVE" if decision == "KEEP_BLOCK" else "FALSE_POSITIVE"
-                match_class = re.search(
-                    r"Classification:\s*[*_]*([A-Z_]+)",
-                    response
-                )
-                if match_class:
-                    classification = match_class.group(1).strip()
-
-                corrected_attack = "Benign" if decision == "UNBLOCK" else alert.get("reason", "SYN")
-                match_attack = re.search(
-                    r"Corrected_Attack:\s*[*_]*([^\n*]+)",
-                    response
-                )
-                if match_attack:
-                    val = match_attack.group(1).strip().replace('*', '').strip()
-                    if val.upper() != "NONE":
-                        corrected_attack = val
-
-                if decision == "UNBLOCK":
-                    corrected_attack = "Benign"
-                else:
-                    corrected_attack = normalize(
-                        corrected_attack,
-                        fallback=alert.get("reason", "SYN")
-                    )
-
-                match_reason = re.search(
-                    r"Reason:\s*([\s\S]+?)(?=\n\s*(?:Final Answer|Classification|Corrected_Attack|Action|Thought)|$)",
-                    response
-                )
-                if match_reason:
-                    reason = match_reason.group(1).strip()
-                else:
-                    parts = response.split("Final Answer:")
-                    reason = parts[0].strip() if len(parts) > 1 else response.strip()
-
-                if "misclass" in reason.lower() and classification == "TRUE_POSITIVE":
-                    classification = "MISCLASSIFIED_ATTACK"
-
-                if decision == "UNBLOCK":
-                    self.dispatch(
-                        "execute_unban",
-                        alert.get("src_ip", "")
-                    )
-
-                history.append(
-                    {
-                        "role": "assistant",
-                        "content": response
-                    }
-                )
-
-                return {
-                    "decision": decision,
-                    "classification": classification,
-                    "corrected_attack": corrected_attack,
-                    "reason": reason,
-                    "steps": step,
-                    "history": history
-                }
 
             msgs.append({"role": "assistant", "content": response})
-            msgs.append({"role": "user", "content": "Observation: Please proceed by specifying Thought: and Action: tool_name(argument), or Final Answer: and Reason:."})
+            msgs.append({
+                "role": "user",
+                "content": "Observation: Please proceed by specifying Thought: and Action: tool_name(argument), or Final JSON: {...}."
+            })
 
-        msgs.append({"role": "user", "content": "Evidence gathering complete. Provide your Final Answer now (KEEP_BLOCK or UNBLOCK), Classification, Corrected_Attack, with Reason:."})
+        msgs.append({
+            "role": "user",
+            "content": "Evidence gathering complete. Provide your Final JSON now with decision, classification, corrected_attack, key_evidence, and reason."
+        })
         response = self.query("", messages=msgs)
 
-        match_ans = re.search(
-            r"Final Answer:\s*[*_]*([A-Z_]+)",
-            response
+        return self._finalize(
+            alert,
+            response,
+            msgs,
+            history,
+            "\n".join(pack_parts),
+            subnet_obs,
+            max_steps
         )
-        if match_ans:
-            decision = match_ans.group(1).strip()
-
-        classification = "TRUE_POSITIVE" if decision == "KEEP_BLOCK" else "FALSE_POSITIVE"
-        match_class = re.search(
-            r"Classification:\s*[*_]*([A-Z_]+)",
-            response
-        )
-        if match_class:
-            classification = match_class.group(1).strip()
-
-        corrected_attack = "Benign" if decision == "UNBLOCK" else alert.get("reason", "SYN")
-        match_attack = re.search(
-            r"Corrected_Attack:\s*[*_]*([^\n*]+)",
-            response
-        )
-        if match_attack:
-            val = match_attack.group(1).strip().replace('*', '').strip()
-            if val.upper() != "NONE":
-                corrected_attack = val
-
-        if decision == "UNBLOCK":
-            corrected_attack = "Benign"
-        else:
-            corrected_attack = normalize(
-                corrected_attack,
-                fallback=alert.get("reason", "SYN")
-            )
-
-        match_reason = re.search(
-            r"Reason:\s*([\s\S]+?)(?=\n\s*(?:Final Answer|Classification|Corrected_Attack|Action|Thought)|$)",
-            response
-        )
-        if match_reason:
-            reason = match_reason.group(1).strip()
-        else:
-            parts = response.split("Final Answer:")
-            reason = parts[0].strip() if len(parts) > 1 else response.strip()
-
-        if "misclass" in reason.lower() and classification == "TRUE_POSITIVE":
-            classification = "MISCLASSIFIED_ATTACK"
-
-        if decision == "UNBLOCK":
-            self.dispatch(
-                "execute_unban",
-                alert.get("src_ip", "")
-            )
-
-        history.append(
-            {
-                "role": "assistant",
-                "content": response
-            }
-        )
-
-        return {
-            "decision": decision,
-            "classification": classification,
-            "corrected_attack": corrected_attack,
-            "reason": reason,
-            "steps": max_steps,
-            "history": history
-        }
 
     def explain(self, alert, packets=None):
         attack = alert.get("reason", "DDoS")

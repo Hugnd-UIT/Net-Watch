@@ -834,7 +834,9 @@ def by_ip(
             "ack_count": row["ack_count"],
             "rst_count": row["rst_count"],
             "flow_duration_ms": row["flow_duration_ms"],
-            "flow_bytes_s": row["flow_bytes_s"]
+            "flow_bytes_s": row["flow_bytes_s"],
+            "ml_conf": row["ml_conf"],
+            "band": row["band"]
         }
 
         if row["audit_payload"]:
@@ -853,68 +855,6 @@ def by_ip(
     conn.close()
 
     return records
-
-
-def unbans(
-    path=DB_PATH
-):
-    init(
-        path
-    )
-
-    conn = connect(
-        path
-    )
-
-    cur = conn.cursor()
-
-    cur.execute(
-        """
-        SELECT DISTINCT src_ip
-        FROM alerts
-        WHERE (audit_decision = 'UNBLOCK'
-            OR audit_classification IN ('FALSE_POSITIVE', 'BENIGN'))
-          AND unbanned_processed = 0;
-        """
-    )
-
-    result = [
-        row["src_ip"]
-        for row in cur.fetchall()
-    ]
-
-    cur.close()
-
-    conn.close()
-
-    return result
-
-
-def unbanned(
-    ip,
-    path=DB_PATH
-):
-    with LOCK:
-        conn = connect(
-            path
-        )
-
-        cur = conn.cursor()
-
-        cur.execute(
-            """
-            UPDATE alerts
-            SET unbanned_processed = 1
-            WHERE src_ip = ?;
-            """,
-            (ip,)
-        )
-
-        conn.commit()
-
-        cur.close()
-
-        conn.close()
 
 
 def history(
