@@ -116,7 +116,7 @@ def train_xgb(prev, x_new, y_new, x_anc, y_anc, num_class, cfg=None):
                         break
 
     if novel:
-        return xgb.train(params, dtrain, num_boost_round=max(rounds, 60))
+        return xgb.train(params, dtrain, num_boost_round=max(rounds, 100))
 
     return xgb.train(
         params,

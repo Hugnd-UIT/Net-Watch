@@ -338,7 +338,9 @@ class Engine:
         if not choices:
             raise RuntimeError("LLM API returned empty choices list.")
 
-        return choices[0]["message"]["content"].strip()
+        msg = choices[0].get("message", {}) or {}
+        text = msg.get("content") or msg.get("reasoning_content") or ""
+        return str(text).strip()
 
     def dispatch(self, action_name, action_input):
         if action_name == "execute_unban":

@@ -235,6 +235,8 @@ def test_engine_cloud_api_and_no_shell_tool(tmp_path, monkeypatch):
         "llm:\n  url: https://api.xkiro.com/v1\n  model: mistralai/mistral-large-2512\n  api_key: test-key\n",
         encoding="utf-8"
     )
+    import agent.engine as eng_mod
+    monkeypatch.setattr(eng_mod, "ENV_PATH", str(tmp_path / "no.env"))
     for k in ("LLM_URL", "LLM_MODEL", "LLM_API_KEY"):
         monkeypatch.delenv(k, raising=False)
 

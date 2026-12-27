@@ -230,3 +230,9 @@ def test_eval_stats_helpers():
     assert bench.mcnemar(2, 16) == pytest.approx(0.001312, abs=1e-5)
     lo, hi = bench.wilson(16, 80)
     assert 0.12 <= lo <= 0.135 and 0.29 <= hi <= 0.31
+
+    # Verify _metrics uses only present test classes for Macro-F1
+    yt = np.array([0, 0, 1, 1, 2, 2])
+    yp = np.array([0, 0, 1, 1, 2, 2])
+    m = bench._metrics(yt, yp, benign_id=0)
+    assert m["acc"] == 1.0 and m["macro_f1"] == 1.0 and m["mcc"] == 1.0 and m["fpr"] == 0.0

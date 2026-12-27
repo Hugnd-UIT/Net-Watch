@@ -191,6 +191,7 @@ def test_engine_react_json_self_correction_and_unban_gate(tmp_path, monkeypatch)
         "llm:\n  url: https://api.xkiro.com/v1\n  model: mistralai/mistral-large-2512\n  api_key: test-key\n",
         encoding="utf-8"
     )
+    monkeypatch.setattr(engine, "ENV_PATH", str(tmp_path / "no.env"))
     for k in ("LLM_URL", "LLM_MODEL", "LLM_API_KEY"):
         monkeypatch.delenv(k, raising=False)
 
